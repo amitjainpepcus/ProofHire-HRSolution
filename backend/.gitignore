@@ -1,0 +1,5 @@
+.env
+proofhire.db
+uploads/
+.venv/
+__pycache__/

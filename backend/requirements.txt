@@ -1,0 +1,13 @@
+fastapi>=0.110.0
+uvicorn[standard]>=0.23.0
+python-multipart>=0.0.9
+pymupdf>=1.23.0
+python-docx>=1.0.0
+pydantic>=2.6
+python-dotenv>=1.0.0
+PyJWT[crypto]>=2.8.0
+tzdata>=2024.1
+
+# LLM providers - install both; ai_agent.py only imports the one you select
+anthropic>=0.40.0
+google-genai>=1.30.0
