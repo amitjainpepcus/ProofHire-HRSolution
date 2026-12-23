@@ -57,6 +57,25 @@ export const PERMISSION_LABELS = {
   view_reports: 'View Reports'
 };
 
+export const PERMISSION_DESCRIPTIONS = {
+  manage_users: 'Create, edit, activate/deactivate users and assign roles',
+  manage_permissions: 'Configure and review role and permission definitions',
+  manage_jobs: 'Create, edit, and manage Job Master templates',
+  manage_candidates: 'Upload resumes, run AI screening, re-evaluate, and delete candidates',
+  shortlist_candidates: 'Shortlist candidates for interviews',
+  manage_interviews: 'Create interview workflows, assign interviewers, and schedule interviews',
+  view_assigned_interviews: 'View assigned candidates, resumes, job descriptions, and interview history',
+  submit_feedback: 'Submit interview feedback, criteria ratings, and Pass/Fail/Hold recommendations',
+  review_feedback: 'Review submitted interviewer feedback',
+  approve_candidates: 'Approve, reject, hold, or request changes on assigned interview feedback',
+  approve_final_hiring: 'Approve or reject final hiring recommendations (management gate)',
+  finalize_hiring: 'Complete final hiring decisions',
+  manage_email_templates: 'Manage email templates and candidate communication',
+  manage_settings: 'Manage application-level configuration and settings',
+  view_audit_logs: 'Access role, permission, and activity audit history',
+  view_reports: 'Access recruitment reports and evaluation analytics'
+};
+
 export const ROLE_PERMISSIONS = {
   super_admin: [...ALL_PERMISSIONS],
   admin: [
@@ -77,12 +96,19 @@ export const ROLE_PERMISSIONS = {
   approver: ['approve_candidates']
 };
 
-export function getRoleLabel(role) {
-  return ROLE_LABELS[role] || 'Interviewer / User';
+export function getRoleLabel(role, customLabel) {
+  if (customLabel && String(customLabel).trim()) return String(customLabel).trim();
+  if (!role) return 'Interviewer / User';
+  if (ROLE_LABELS[role]) return ROLE_LABELS[role];
+  return String(role)
+    .split('_')
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(' ');
 }
 
 export function getRoleBadgeStyle(role) {
-  return ROLE_BADGE_STYLES[role] || ROLE_BADGE_STYLES.interviewer;
+  return ROLE_BADGE_STYLES[role] || 'bg-indigo-50 text-indigo-700 border-indigo-200';
 }
 
 export function hasPermission(user, permission) {

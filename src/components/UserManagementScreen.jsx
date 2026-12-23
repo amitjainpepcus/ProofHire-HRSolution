@@ -12,15 +12,17 @@ import {
   RefreshCw,
   CheckCircle2,
   Ban,
-  Sliders
+  Lock
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import DraftStatusBanner from './DraftStatusBanner';
 import {
   getUsers,
   createUser,
   updateUser,
   changeUserRole,
   changeUserStatus,
+  getRolesCatalog,
   getAuditLogs
 } from '../services/api';
 import { formatShortDate } from '../utils/format';
@@ -35,68 +37,97 @@ import {
   getRoleBadgeStyle
 } from '../utils/permissions';
 
-function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClose }) {
+const FALLBACK_ACTIVE_ROLES = [
+  ROLES.SUPER_ADMIN,
+  ROLES.ADMIN,
+  ROLES.INTERVIEWER,
+  ROLES.APPROVER
+].map((id) => ({
+  id,
+  role_key: id,
+  label: ROLE_LABELS[id] || id,
+  role_name: ROLE_LABELS[id] || id,
+  is_active: true,
+  permissions: ROLE_PERMISSIONS[id] || []
+}));
+
+function UserFormModal({
+  open,
+  mode,
+  initialUser,
+  activeRoles,
+  isSelf,
+  saving,
+  assistantDraft = null,
+  onDraftChange = null,
+  onDiscardDraft = null,
+  onSave,
+  onClose
+}) {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState(ROLES.INTERVIEWER);
   const [isActive, setIsActive] = useState(true);
-  const [granted, setGranted] = useState([]);
-  const [revoked, setRevoked] = useState([]);
-  const [showPermissions, setShowPermissions] = useState(false);
+  const [showPermissions, setShowPermissions] = useState(true);
   const [error, setError] = useState('');
+
+  const availableRoles = activeRoles && activeRoles.length > 0 ? activeRoles : FALLBACK_ACTIVE_ROLES;
 
   useEffect(() => {
     if (!open) return;
-    if (mode === 'edit' && initialUser) {
+    if (assistantDraft && assistantDraft.appliedToForm && assistantDraft.data) {
+      setFullName(assistantDraft.data.full_name || '');
+      setEmail(assistantDraft.data.email || '');
+      setRole(assistantDraft.data.role || ROLES.INTERVIEWER);
+      setIsActive(assistantDraft.data.is_active !== false);
+    } else if (mode === 'edit' && initialUser) {
       setFullName(initialUser.full_name || '');
       setEmail(initialUser.email || '');
       setRole(initialUser.role || ROLES.INTERVIEWER);
       setIsActive(Boolean(initialUser.is_active));
-      setGranted(initialUser.custom_permissions?.granted || []);
-      setRevoked(initialUser.custom_permissions?.revoked || []);
     } else {
       setFullName('');
       setEmail('');
-      setRole(ROLES.INTERVIEWER);
+      const defaultRole =
+        availableRoles.find((r) => (r.role_key || r.id) === ROLES.INTERVIEWER) || availableRoles[0];
+      setRole(defaultRole ? defaultRole.role_key || defaultRole.id : ROLES.INTERVIEWER);
       setIsActive(true);
-      setGranted([]);
-      setRevoked([]);
     }
-    setShowPermissions(false);
+    setShowPermissions(true);
     setError('');
-  }, [open, mode, initialUser]);
+  }, [open, mode, initialUser, assistantDraft?.draftId, assistantDraft?.assistantRevision, assistantDraft?.appliedToForm]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const emitUserDraftSync = (next) => {
+    if (onDraftChange && assistantDraft && assistantDraft.appliedToForm) {
+      onDraftChange({
+        full_name: next.full_name ?? fullName,
+        email: next.email ?? email,
+        role: next.role ?? role,
+        is_active: next.is_active ?? isActive
+      });
+    }
+  };
 
   if (!open) return null;
 
-  const baseRolePerms = new Set(ROLE_PERMISSIONS[role] || []);
+  const selectedRoleObj = availableRoles.find(
+    (r) => (r.role_key || r.id || '').toLowerCase() === (role || '').toLowerCase()
+  );
+  const roleBasePerms = selectedRoleObj?.permissions || ROLE_PERMISSIONS[role] || [];
+  const roleChanged = mode === 'edit' && initialUser && (initialUser.role || '').toLowerCase() !== (role || '').toLowerCase();
+  const existingOverrides =
+    mode === 'edit' && !roleChanged
+      ? initialUser?.custom_permissions || { granted: [], revoked: [] }
+      : { granted: [], revoked: [] };
 
-  const isPermEnabled = (perm) => {
-    if (revoked.includes(perm)) return false;
-    if (granted.includes(perm)) return true;
-    return baseRolePerms.has(perm);
-  };
+  const effectivePreviewSet = new Set(roleBasePerms);
+  (existingOverrides.revoked || []).forEach((p) => effectivePreviewSet.delete(p));
+  (existingOverrides.granted || []).forEach((p) => effectivePreviewSet.add(p));
 
-  const togglePerm = (perm) => {
-    if (role === ROLES.SUPER_ADMIN && (perm === 'manage_users' || perm === 'manage_permissions')) {
-      return;
-    }
-    if (role !== ROLES.SUPER_ADMIN && (perm === 'manage_users' || perm === 'manage_permissions')) {
-      return;
-    }
-    const currentlyEnabled = isPermEnabled(perm);
-    const inBase = baseRolePerms.has(perm);
-    if (currentlyEnabled) {
-      setGranted((prev) => prev.filter((p) => p !== perm));
-      if (inBase) {
-        setRevoked((prev) => (prev.includes(perm) ? prev : [...prev, perm]));
-      }
-    } else {
-      setRevoked((prev) => prev.filter((p) => p !== perm));
-      if (!inBase) {
-        setGranted((prev) => (prev.includes(perm) ? prev : [...prev, perm]));
-      }
-    }
-  };
+  const roleHasUserCurrentlyInactive =
+    mode === 'edit' &&
+    initialUser &&
+    !availableRoles.some((r) => (r.role_key || r.id) === initialUser.role);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -111,13 +142,19 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
       return;
     }
     setError('');
-    onSave({
+    const payload = {
       full_name: trimmedName,
       email: trimmedEmail,
       role,
-      is_active: isActive,
-      custom_permissions: { granted, revoked }
-    });
+      is_active: isActive
+    };
+    if (selectedRoleObj?.role_id) {
+      payload.role_id = selectedRoleObj.role_id;
+    }
+    if (mode === 'create' || roleChanged) {
+      payload.custom_permissions = { granted: [], revoked: [] };
+    }
+    onSave(payload);
   };
 
   return (
@@ -130,10 +167,10 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
         <div className="flex items-center justify-between pb-3 border-b border-slate-100">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
-              {mode === 'edit' ? 'Edit User & Permissions' : 'Add User'}
+              {mode === 'edit' ? 'Edit User & Role Assignment' : 'Add User'}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Identity and passwords are managed via Supabase Auth; roles and access are enforced here.
+              Identity and passwords are managed via Supabase Auth; roles are loaded from User Role Master.
             </p>
           </div>
           <button
@@ -146,6 +183,14 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {assistantDraft && assistantDraft.appliedToForm && (
+          <DraftStatusBanner
+            draft={assistantDraft}
+            actionHint="Verify full name, email, and assigned role from User Role Master before saving."
+            onDiscard={onDiscardDraft}
+          />
+        )}
 
         {error && (
           <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
@@ -162,7 +207,11 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
               id="um-full-name"
               type="text"
               value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setFullName(v);
+                emitUserDraftSync({ full_name: v });
+              }}
               placeholder="Jane Recruiter"
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
             />
@@ -176,7 +225,11 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
               id="um-email"
               type="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setEmail(v);
+                emitUserDraftSync({ email: v });
+              }}
               placeholder="jane.recruiter@company.com"
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
             />
@@ -185,23 +238,32 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="um-role" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Role
+                Assigned Role
               </label>
               <select
                 id="um-role"
                 value={role}
                 disabled={isSelf}
                 onChange={(e) => {
-                  setRole(e.target.value);
-                  setGranted([]);
-                  setRevoked([]);
+                  const v = e.target.value;
+                  setRole(v);
+                  emitUserDraftSync({ role: v });
                 }}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 disabled:bg-slate-100 disabled:text-slate-500"
               >
-                <option value={ROLES.SUPER_ADMIN}>{ROLE_LABELS.super_admin}</option>
-                <option value={ROLES.ADMIN}>{ROLE_LABELS.admin}</option>
-                <option value={ROLES.INTERVIEWER}>{ROLE_LABELS.interviewer}</option>
-                <option value={ROLES.APPROVER}>{ROLE_LABELS.approver}</option>
+                {roleHasUserCurrentlyInactive && (
+                  <option value={initialUser.role} disabled>
+                    {getRoleLabel(initialUser.role, initialUser.role_name)} (Inactive)
+                  </option>
+                )}
+                {availableRoles.map((r) => {
+                  const val = r.role_key || r.id;
+                  return (
+                    <option key={val} value={val}>
+                      {r.role_name || r.label || getRoleLabel(val)}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -229,37 +291,50 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
               className="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-xs font-semibold text-slate-700 transition-colors"
             >
               <span className="flex items-center gap-2">
-                <Sliders className="w-3.5 h-3.5 text-blue-600" />
-                Permission Overrides ({ALL_PERMISSIONS.filter(isPermEnabled).length}/{ALL_PERMISSIONS.length} enabled)
+                <Lock className="w-3.5 h-3.5 text-slate-500" />
+                Role Permissions — Read-Only ({effectivePreviewSet.size}/{ALL_PERMISSIONS.length} enabled)
               </span>
-              <span className="text-[11px] text-blue-600">{showPermissions ? 'Hide' : 'Customize'}</span>
+              <span className="text-[11px] text-blue-600">{showPermissions ? 'Hide' : 'Show'}</span>
             </button>
 
             {showPermissions && (
-              <div className="p-3 grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto bg-white">
-                {ALL_PERMISSIONS.map((perm) => {
-                  const locked = perm === 'manage_users' || perm === 'manage_permissions';
-                  const checked = isPermEnabled(perm);
-                  return (
-                    <label
-                      key={perm}
-                      className={`flex items-start gap-2 p-2 rounded-lg border text-xs ${
-                        locked ? 'bg-slate-50 border-slate-100 opacity-70 cursor-not-allowed' : 'border-slate-200 cursor-pointer hover:bg-slate-50'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={locked}
-                        onChange={() => togglePerm(perm)}
-                        className="mt-0.5 rounded text-blue-600 border-slate-300"
-                      />
-                      <span className="leading-snug text-slate-700 font-medium">
-                        {PERMISSION_LABELS[perm] || perm}
-                      </span>
-                    </label>
-                  );
-                })}
+              <div className="p-3 space-y-2.5 bg-white">
+                <div className="text-[11px] text-slate-500">
+                  Permissions are inherited from User Role Master for{' '}
+                  <strong className="text-slate-700">
+                    {selectedRoleObj?.role_name || selectedRoleObj?.label || getRoleLabel(role)}
+                  </strong>{' '}
+                  and are displayed in read-only mode during role assignment.
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto">
+                  {ALL_PERMISSIONS.map((perm) => {
+                    const checked = effectivePreviewSet.has(perm);
+                    return (
+                      <label
+                        key={perm}
+                        className={`flex items-start gap-2 p-2 rounded-lg border text-xs cursor-not-allowed ${
+                          checked
+                            ? 'bg-blue-50/40 border-blue-200 text-slate-800'
+                            : 'bg-slate-50/70 border-slate-100 text-slate-400'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          readOnly
+                          disabled
+                          className="mt-0.5 rounded text-blue-600 border-slate-300"
+                        />
+                        <div className="min-w-0">
+                          <div className="leading-snug font-medium">
+                            {PERMISSION_LABELS[perm] || perm}
+                          </div>
+                          <code className="text-[10px] text-slate-500">{perm}</code>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -288,8 +363,16 @@ function UserFormModal({ open, mode, initialUser, isSelf, saving, onSave, onClos
   );
 }
 
-export default function UserManagementScreen({ currentUser, onUsersCountChange }) {
+export default function UserManagementScreen({
+  currentUser,
+  onUsersCountChange,
+  assistantDraft = null,
+  onAssistantDraftChange = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null
+}) {
   const [users, setUsers] = useState([]);
+  const [activeRoles, setActiveRoles] = useState(FALLBACK_ACTIVE_ROLES);
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('users'); // 'users' | 'audit'
@@ -302,15 +385,22 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
   const [editingUser, setEditingUser] = useState(null);
   const [saving, setSaving] = useState(false);
   const [busyUserId, setBusyUserId] = useState(null);
+  const lastUserDraftRevRef = React.useRef('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [userList, logs] = await Promise.all([
+      const [userList, rolesRes, logs] = await Promise.all([
         getUsers(),
+        getRolesCatalog().catch(() => null),
         getAuditLogs(100).catch(() => [])
       ]);
       setUsers(userList);
+      if (rolesRes && Array.isArray(rolesRes.roles) && rolesRes.roles.length > 0) {
+        setActiveRoles(rolesRes.roles);
+      } else {
+        setActiveRoles(FALLBACK_ACTIVE_ROLES);
+      }
       setAuditLogs(logs);
       if (onUsersCountChange) onUsersCountChange(userList.length);
     } catch (err) {
@@ -324,6 +414,44 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
     loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) {
+      if (!assistantDraft) lastUserDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastUserDraftRevRef.current !== revKey) {
+      lastUserDraftRevRef.current = revKey;
+      setModalMode('create');
+      setEditingUser(null);
+      setModalOpen(true);
+    }
+  }, [assistantDraft]);
+
+  const roleOptions = useMemo(() => {
+    const byKey = new Map();
+    activeRoles.forEach((r) => {
+      const key = r.role_key || r.id;
+      if (key) {
+        byKey.set(key, {
+          key,
+          label: r.role_name || r.label || getRoleLabel(key),
+          isActive: r.is_active !== false
+        });
+      }
+    });
+    users.forEach((u) => {
+      if (u.role && !byKey.has(u.role)) {
+        byKey.set(u.role, {
+          key: u.role,
+          label: getRoleLabel(u.role, u.role_name),
+          isActive: false
+        });
+      }
+    });
+    return Array.from(byKey.values());
+  }, [activeRoles, users]);
+
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return users.filter((u) => {
@@ -334,7 +462,7 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
       return (
         (u.full_name || '').toLowerCase().includes(q) ||
         (u.email || '').toLowerCase().includes(q) ||
-        getRoleLabel(u.role).toLowerCase().includes(q)
+        getRoleLabel(u.role, u.role_name).toLowerCase().includes(q)
       );
     });
   }, [users, searchQuery, roleFilter, statusFilter]);
@@ -359,6 +487,7 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
         toast.success(`Updated "${payload.full_name}".`);
       }
       setModalOpen(false);
+      if (assistantDraft && onAssistantDraftSaved) onAssistantDraftSaved();
       await loadData();
     } catch (err) {
       toast.error(err.message || 'Failed to save user.');
@@ -369,10 +498,13 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
 
   const handleQuickRoleChange = async (user, nextRole) => {
     if (user.role === nextRole) return;
+    const roleObj = activeRoles.find((r) => (r.role_key || r.id) === nextRole);
     setBusyUserId(user.id);
     try {
       await changeUserRole(user.id, nextRole);
-      toast.success(`Changed ${user.full_name || user.email} role to ${getRoleLabel(nextRole)}.`);
+      toast.success(
+        `Changed ${user.full_name || user.email} role to ${getRoleLabel(nextRole, roleObj?.role_name || roleObj?.label)}.`
+      );
       await loadData();
     } catch (err) {
       toast.error(err.message || 'Failed to change role.');
@@ -489,10 +621,11 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
                 className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-white"
               >
                 <option value="all">All Roles</option>
-                <option value={ROLES.SUPER_ADMIN}>Super Admin</option>
-                <option value={ROLES.ADMIN}>Admin / HR</option>
-                <option value={ROLES.INTERVIEWER}>Interviewer / User</option>
-                <option value={ROLES.APPROVER}>Approver</option>
+                {roleOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}{opt.isActive ? '' : ' (Inactive)'}
+                  </option>
+                ))}
               </select>
 
               <select
@@ -568,7 +701,7 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
                               <span
                                 className={`inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${roleBadgeClass}`}
                               >
-                                {getRoleLabel(u.role)}
+                                {getRoleLabel(u.role, u.role_name)}
                               </span>
                             ) : (
                               <select
@@ -578,10 +711,19 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
                                 onChange={(e) => handleQuickRoleChange(u, e.target.value)}
                                 className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/20 ${roleBadgeClass}`}
                               >
-                                <option value={ROLES.SUPER_ADMIN}>{ROLE_LABELS.super_admin}</option>
-                                <option value={ROLES.ADMIN}>{ROLE_LABELS.admin}</option>
-                                <option value={ROLES.INTERVIEWER}>{ROLE_LABELS.interviewer}</option>
-                                <option value={ROLES.APPROVER}>{ROLE_LABELS.approver}</option>
+                                {!activeRoles.some((r) => (r.role_key || r.id) === u.role) && (
+                                  <option value={u.role} disabled>
+                                    {getRoleLabel(u.role, u.role_name)} (Inactive)
+                                  </option>
+                                )}
+                                {activeRoles.map((r) => {
+                                  const val = r.role_key || r.id;
+                                  return (
+                                    <option key={val} value={val}>
+                                      {r.role_name || r.label || getRoleLabel(val)}
+                                    </option>
+                                  );
+                                })}
                               </select>
                             )}
                           </td>
@@ -701,8 +843,16 @@ export default function UserManagementScreen({ currentUser, onUsersCountChange }
         open={modalOpen}
         mode={modalMode}
         initialUser={editingUser}
+        activeRoles={activeRoles}
         isSelf={Boolean(editingUser && isSelfUser(editingUser))}
         saving={saving}
+        assistantDraft={assistantDraft}
+        onDraftChange={onAssistantDraftChange}
+        onDiscardDraft={() => {
+          lastUserDraftRevRef.current = '';
+          if (onDiscardAssistantDraft) onDiscardAssistantDraft();
+          setModalOpen(false);
+        }}
         onSave={handleSaveUser}
         onClose={() => !saving && setModalOpen(false)}
       />

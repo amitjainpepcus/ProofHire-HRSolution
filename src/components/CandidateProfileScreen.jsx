@@ -30,7 +30,8 @@ import {
   GitBranch,
   PlayCircle,
   Lock,
-  ClipboardCheck
+  ClipboardCheck,
+  Layers
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { getFitBandBadge } from '../mock/candidatesData';
@@ -67,11 +68,14 @@ import {
 import { WorkflowRoundSequenceList, InitiateInterviewModal } from './WorkflowPreviewModal';
 import PrepareEmailModal from './PrepareEmailModal';
 import CandidateTimelinePanel from './CandidateTimelinePanel';
+import ConsolidatedCandidateFeedbackPanel from './ConsolidatedCandidateFeedbackPanel';
+import { hasAnyPermission } from '../utils/permissions';
 
 const Empty = ({ children }) => <p className="text-xs text-slate-400 italic">{children}</p>;
 
 export default function CandidateProfileScreen({
   candidate,
+  currentUser = null,
   initialTab = 'evaluation',
   jobData,
   canManageCandidates = true,
@@ -97,6 +101,7 @@ export default function CandidateProfileScreen({
   const [initiateModalOpen, setInitiateModalOpen] = useState(false);
   const [initiateBusy, setInitiateBusy] = useState(false);
   const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [showRawRoundList, setShowRawRoundList] = useState(false);
 
   useEffect(() => {
     setProfileTab(initialTab || 'evaluation');
@@ -237,6 +242,17 @@ export default function CandidateProfileScreen({
     }
   };
 
+  const canViewConsolidatedFeedback =
+    currentUser?.role === 'super_admin' ||
+    hasAnyPermission(currentUser, [
+      'review_feedback',
+      'approve_candidates',
+      'approve_feedback',
+      'approve_final_hiring',
+      'finalize_hiring',
+      'manage_users'
+    ]);
+
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto space-y-6">
       {/* Top Action Bar */}
@@ -329,12 +345,32 @@ export default function CandidateProfileScreen({
           <History className="w-3.5 h-3.5" />
           Candidate Timeline
         </button>
+        {canViewConsolidatedFeedback && (
+          <button
+            type="button"
+            onClick={() => setProfileTab('consolidated-feedback')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${
+              profileTab === 'consolidated-feedback'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            Consolidated Feedback (Short / Long)
+          </button>
+        )}
       </div>
 
       {profileTab === 'timeline' ? (
         <CandidateTimelinePanel
           candidateId={candidate.dbId || candidate.id}
           onNavigateScreen={onNavigateScreen}
+        />
+      ) : profileTab === 'consolidated-feedback' && canViewConsolidatedFeedback ? (
+        <ConsolidatedCandidateFeedbackPanel
+          candidateId={candidate.dbId || candidate.id}
+          currentUser={currentUser}
+          surface="feedback-review"
         />
       ) : (
         <>
@@ -723,10 +759,36 @@ export default function CandidateProfileScreen({
                 Round-wise interviewer evaluations and feedback history — tracked independently from Resume Screening ({candidate.fitScore}%) and Final Hiring Decision.
               </p>
             </div>
-            <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-              {candidate.interviewEvaluation.final_hiring_decision?.status || 'Pending Final Hiring Decision'}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {canViewConsolidatedFeedback &&
+                (candidate.interviewEvaluation.total_rounds > 0 ||
+                  (candidate.interviewEvaluation.rounds || []).length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setShowRawRoundList((p) => !p)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200"
+                >
+                  {showRawRoundList ? 'Show Short / Long View' : 'Show Round Cards'}
+                </button>
+              )}
+              <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                {candidate.interviewEvaluation.final_hiring_decision?.status || 'Pending Final Hiring Decision'}
+              </span>
+            </div>
           </div>
+
+          {canViewConsolidatedFeedback &&
+          !showRawRoundList &&
+          (candidate.interviewEvaluation.total_rounds > 0 ||
+            (candidate.interviewEvaluation.rounds || []).length > 0) ? (
+            <ConsolidatedCandidateFeedbackPanel
+              candidateId={candidate.dbId || candidate.id}
+              currentUser={currentUser}
+              surface="feedback-review"
+              compactHeader
+            />
+          ) : (
+            <>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
@@ -897,6 +959,8 @@ export default function CandidateProfileScreen({
             <strong className="text-slate-800">Evaluation Separation Notice:</strong>{' '}
             1. Resume Screening Score ({candidate.fitScore}%) · 2. Interview Round Evaluation (above) · 3. Final Hiring Decision ({candidate.interviewEvaluation.final_hiring_decision?.status || 'Pending Final Hiring Decision'}).
           </div>
+            </>
+          )}
         </section>
       )}
 

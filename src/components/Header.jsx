@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Menu, ChevronDown, LogOut, ShieldCheck, Bell, CheckCheck } from 'lucide-react';
+import { Menu, ChevronDown, LogOut, ShieldCheck, Bell, CheckCheck, Bot } from 'lucide-react';
 import { getRoleBadgeStyle, getRoleLabel } from '../utils/permissions';
 import { formatShortDate } from '../utils/format';
 
@@ -15,7 +15,9 @@ export default function Header({
   onMarkAllNotificationsRead,
   onOpenNotificationsCenter,
   onOpenNotificationPreferences,
-  onOpenNotificationItem
+  onOpenNotificationItem,
+  showAssistantButton = false,
+  onOpenAssistant
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -77,6 +79,17 @@ export default function Header({
 
       {user && (
         <div className="flex items-center gap-2.5 flex-shrink-0">
+          {showAssistantButton && onOpenAssistant && (
+            <button
+              type="button"
+              onClick={onOpenAssistant}
+              aria-label="Open Hiring Workflow Assistant"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100 text-xs font-semibold transition-colors"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Ask Assistant</span>
+            </button>
+          )}
           {/* In-App Notifications */}
           <div className="relative" ref={notifRef}>
             <button

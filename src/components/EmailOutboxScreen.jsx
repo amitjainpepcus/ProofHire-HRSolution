@@ -26,7 +26,12 @@ const STATUS_BADGE = {
   Failed: 'bg-rose-100 text-rose-900 border-rose-300'
 };
 
-export default function EmailOutboxScreen() {
+export default function EmailOutboxScreen({
+  assistantDraft = null,
+  onAssistantDraftChange = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null
+}) {
   const [emails, setEmails] = useState([]);
   const [counts, setCounts] = useState({ total: 0, Draft: 0, Queued: 0, Simulated: 0, Cancelled: 0, Failed: 0 });
   const [providerSettings, setProviderSettings] = useState(null);
@@ -38,6 +43,7 @@ export default function EmailOutboxScreen() {
 
   const [detailEmail, setDetailEmail] = useState(null);
   const [composerOpen, setComposerOpen] = useState(false);
+  const lastEmailDraftRevRef = React.useRef('');
 
   const loadOutbox = useCallback(async () => {
     setLoading(true);
@@ -61,6 +67,18 @@ export default function EmailOutboxScreen() {
   useEffect(() => {
     loadOutbox();
   }, [loadOutbox]);
+
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) {
+      if (!assistantDraft) lastEmailDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastEmailDraftRevRef.current !== revKey) {
+      lastEmailDraftRevRef.current = revKey;
+      setComposerOpen(true);
+    }
+  }, [assistantDraft]);
 
   const handleViewDetail = async (id) => {
     try {
@@ -326,8 +344,18 @@ export default function EmailOutboxScreen() {
 
       <PrepareEmailModal
         open={composerOpen}
+        assistantDraft={assistantDraft}
+        onDraftChange={onAssistantDraftChange}
+        onDiscardDraft={() => {
+          lastEmailDraftRevRef.current = '';
+          if (onDiscardAssistantDraft) onDiscardAssistantDraft();
+          setComposerOpen(false);
+        }}
         onClose={() => setComposerOpen(false)}
-        onSuccess={() => loadOutbox()}
+        onSuccess={() => {
+          if (assistantDraft && onAssistantDraftSaved) onAssistantDraftSaved();
+          loadOutbox();
+        }}
       />
     </div>
   );

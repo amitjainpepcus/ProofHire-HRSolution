@@ -44,6 +44,8 @@ class AuthenticatedUser:
     created_at: Optional[str]
     last_login_at: Optional[str]
     claims: Dict[str, Any]
+    role_id: Optional[int] = None
+    role_name: Optional[str] = None
 
     def has_permission(self, permission: str) -> bool:
         return permission in self.permissions
@@ -132,6 +134,7 @@ def verify_supabase_jwt(token: str) -> Dict[str, Any]:
             algorithms=ALLOWED_JWKS_ALGORITHMS,
             issuer=issuer,
             audience=audience,
+            leeway=5,
             options={
                 "require": ["exp", "sub", "iss"],
                 "verify_signature": True,
@@ -183,7 +186,10 @@ def get_current_user(
         )
 
     role = app_user["role"]
-    effective_permissions = resolve_permissions(role, app_user.get("custom_permissions"))
+    if isinstance(app_user.get("permissions"), (list, tuple, set, frozenset)):
+        effective_permissions = frozenset(app_user["permissions"])
+    else:
+        effective_permissions = resolve_permissions(role, app_user.get("custom_permissions"))
 
     return AuthenticatedUser(
         user_id=sub,
@@ -196,6 +202,8 @@ def get_current_user(
         created_at=app_user.get("created_at"),
         last_login_at=app_user.get("last_login_at"),
         claims=claims,
+        role_id=app_user.get("role_id"),
+        role_name=app_user.get("role_name") or role,
     )
 
 
@@ -226,3 +234,30 @@ def require_permission(*required_permissions: str) -> Callable[[AuthenticatedUse
         return current_user
 
     return _dependency
+
+
+def require_super_admin(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> AuthenticatedUser:
+    """Strictly enforce that the authenticated user is an active Super Admin with manage_permissions."""
+    if (current_user.role or "").strip().lower() != "super_admin" or not current_user.has_permission("manage_permissions"):
+        try:
+            import audit_timeline_service
+
+            audit_timeline_service.append_audit_log(
+                action="unauthorized_access_blocked",
+                category="Security",
+                entity_type="endpoint",
+                entity_id="role_master",
+                actor_user_id=current_user.user_id,
+                actor_name=current_user.full_name or current_user.email or current_user.user_id,
+                reason=f"Role '{current_user.role}' attempted Super Admin Role Master action without authorization.",
+                source="System",
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only authorized Super Admin users can manage Role Master definitions.",
+        )
+    return current_user

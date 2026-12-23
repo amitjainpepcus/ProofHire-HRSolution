@@ -18,16 +18,17 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 import ai_agent  # also loads backend/.env
 import analytics_service
 import audit_timeline_service
+import draft_adapters
 import email_service
 import hiring_agents
 import notifications_engine
-from auth import AuthenticatedUser, get_current_user, is_auth_configured, require_permission
+from auth import AuthenticatedUser, get_current_user, is_auth_configured, require_permission, require_super_admin
 from database import (
     APPROVAL_MODES,
     APPROVAL_REQUIREMENTS,
@@ -44,6 +45,7 @@ from database import (
     NOTIFICATION_PRIORITIES,
     RATING_SCALE_LABELS,
     RECOMMENDED_NEXT_STEPS_OPTIONS,
+    RoleAssignedError,
     SUITABILITY_LEVELS,
     WORKFLOW_DECISION_OPTIONS,
     WORKFLOW_INTERVIEW_TYPES,
@@ -60,30 +62,37 @@ from database import (
     check_round_schedule_conflicts,
     compare_final_review_candidates,
     configure_workflow_round_approval_rule,
+    create_and_schedule_interview_assignment,
     create_app_user,
     create_interview_workflow,
     create_job_master,
+    create_role_master,
     deactivate_interview_workflow,
     delete_all_candidates,
     delete_candidate_by_id,
     delete_evaluation_criterion,
     delete_or_deactivate_job_master,
+    delete_role_master,
     duplicate_interview_workflow,
+    duplicate_role_master,
     get_active_workflow_for_job,
     get_all_candidates,
     get_app_user_by_email,
     get_app_user_by_id,
     get_approval_feedback_detail,
     get_candidate_by_id,
+    get_candidate_consolidated_feedback,
     get_candidate_file_info,
     get_candidate_interview_evaluation_summary,
     get_candidate_interview_process,
     get_candidate_resume_text,
     get_candidate_shortlists,
+    get_dynamic_role_catalog,
     get_feedback_detail,
     get_final_hiring_config,
     get_final_hiring_history,
     get_final_hiring_review_detail,
+    get_interview_assignment_options,
     get_interview_round_detail,
     get_interview_workflow_by_id,
     get_interviewer_preparation_note,
@@ -92,6 +101,7 @@ from database import (
     get_job_master_by_title,
     get_latest_job,
     get_or_create_job,
+    get_role_master_by_id,
     get_round_feedback_context,
     get_round_schedule_history,
     get_shortlist_by_id,
@@ -115,6 +125,7 @@ from database import (
     list_job_masters,
     list_my_interviews,
     list_role_audit_logs,
+    list_role_masters,
     list_shortlists,
     list_user_notifications,
     list_workflows_for_job,
@@ -136,6 +147,7 @@ from database import (
     save_job_requirements,
     schedule_interview_round,
     search_job_masters,
+    set_role_master_status,
     shortlist_candidate,
     submit_final_recommendation,
     submit_interview_feedback,
@@ -145,12 +157,13 @@ from database import (
     update_final_hiring_config,
     update_interview_workflow,
     update_job_master,
+    update_role_master,
     update_shortlist_notes,
     update_shortlist_status,
     upsert_evaluation_criterion,
     upsert_interviewer_preparation_note,
 )
-from permissions import get_role_catalog
+from permissions import ALL_PERMISSIONS, PERMISSION_DESCRIPTIONS, PERMISSION_LABELS, get_role_catalog
 from resume_parser import parse_resume
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -419,6 +432,8 @@ def get_authenticated_profile(current_user: AuthenticatedUser = Depends(get_curr
             "email": current_user.email,
             "full_name": current_user.full_name,
             "role": current_user.role,
+            "role_id": current_user.role_id,
+            "role_name": current_user.role_name or current_user.role,
             "is_active": current_user.is_active,
             "permissions": sorted(current_user.permissions),
             "created_at": current_user.created_at,
@@ -434,7 +449,7 @@ def get_llm_status(_current_user: AuthenticatedUser = Depends(get_current_user))
 
 
 # =============================================================================
-# User Management, Roles & Audit Logs (Super Admin Only)
+# User Management, Role Master & Audit Logs (Super Admin Only)
 # =============================================================================
 
 class CustomPermissionsPayload(BaseModel):
@@ -445,7 +460,8 @@ class CustomPermissionsPayload(BaseModel):
 class CreateUserPayload(BaseModel):
     full_name: str = Field(min_length=1, max_length=120)
     email: str = Field(min_length=3, max_length=254)
-    role: Literal["super_admin", "admin", "interviewer", "approver"] = "interviewer"
+    role: str = Field(default="interviewer", min_length=1, max_length=64)
+    role_id: Optional[int] = None
     is_active: bool = True
     supabase_user_id: Optional[str] = None
     custom_permissions: Optional[CustomPermissionsPayload] = None
@@ -470,7 +486,8 @@ class CreateUserPayload(BaseModel):
 class UpdateUserPayload(BaseModel):
     full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     email: Optional[str] = Field(default=None, min_length=3, max_length=254)
-    role: Optional[Literal["super_admin", "admin", "interviewer", "approver"]] = None
+    role: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    role_id: Optional[int] = None
     is_active: Optional[bool] = None
     custom_permissions: Optional[CustomPermissionsPayload] = None
 
@@ -486,18 +503,232 @@ class UpdateUserPayload(BaseModel):
 
 
 class ChangeRolePayload(BaseModel):
-    role: Literal["super_admin", "admin", "interviewer", "approver"]
+    role: str = Field(min_length=1, max_length=64)
+    role_id: Optional[int] = None
 
 
 class ChangeStatusPayload(BaseModel):
     is_active: bool
 
 
+class RoleMasterCreatePayload(BaseModel):
+    role_name: str = Field(min_length=2, max_length=80)
+    description: str = Field(default="", max_length=500)
+    permissions: List[str] = Field(default_factory=list)
+    is_active: bool = True
+    role_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class RoleMasterUpdatePayload(BaseModel):
+    role_name: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=500)
+    permissions: Optional[List[str]] = None
+    is_active: Optional[bool] = None
+    reassign_to_role_id: Optional[int] = None
+
+
+class RoleMasterDuplicatePayload(BaseModel):
+    role_name: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=500)
+    is_active: bool = True
+
+
+class RoleMasterStatusPayload(BaseModel):
+    is_active: bool
+    reassign_to_role_id: Optional[int] = None
+
+
 @app.get("/api/roles")
 def get_roles_catalog(
     _current_user: AuthenticatedUser = Depends(require_permission("manage_users", "manage_permissions")),
 ):
-    return {"success": True, **get_role_catalog()}
+    return {"success": True, **get_dynamic_role_catalog()}
+
+
+@app.get("/api/role-master/permissions")
+def get_role_master_permissions(
+    _current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    return {
+        "success": True,
+        "count": len(ALL_PERMISSIONS),
+        "permissions": [
+            {
+                "id": p,
+                "label": PERMISSION_LABELS.get(p, p),
+                "description": PERMISSION_DESCRIPTIONS.get(p, ""),
+            }
+            for p in ALL_PERMISSIONS
+        ],
+    }
+
+
+@app.get("/api/role-master")
+def list_role_master_endpoint(
+    q: Optional[str] = None,
+    role_status: Optional[str] = Query(None, alias="status"),
+    _current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    roles = list_role_masters(search=q, status=role_status)
+    return {
+        "success": True,
+        "count": len(roles),
+        "roles": roles,
+        "permissions": [
+            {
+                "id": p,
+                "label": PERMISSION_LABELS.get(p, p),
+                "description": PERMISSION_DESCRIPTIONS.get(p, ""),
+            }
+            for p in ALL_PERMISSIONS
+        ],
+    }
+
+
+@app.get("/api/role-master/{role_id}")
+def get_role_master_detail_endpoint(
+    role_id: int,
+    _current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    role_item = get_role_master_by_id(role_id)
+    if not role_item:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Role ID {role_id} not found.")
+    return {"success": True, "role": role_item}
+
+
+@app.post("/api/role-master", status_code=status.HTTP_201_CREATED)
+def create_role_master_endpoint(
+    body: RoleMasterCreatePayload,
+    current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    try:
+        created = create_role_master(
+            role_name=body.role_name,
+            description=body.description,
+            permissions=body.permissions,
+            is_active=body.is_active,
+            role_key=body.role_key,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    return {"success": True, "role": created}
+
+
+@app.put("/api/role-master/{role_id}")
+def update_role_master_endpoint(
+    role_id: int,
+    body: RoleMasterUpdatePayload,
+    current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    try:
+        updated = update_role_master(
+            role_id,
+            role_name=body.role_name,
+            description=body.description,
+            permissions=body.permissions,
+            is_active=body.is_active,
+            reassign_to_role_id=body.reassign_to_role_id,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except RoleAssignedError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": str(exc),
+                "assigned_user_count": exc.assigned_user_count,
+                "requires_reassignment": True,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if not updated:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Role ID {role_id} not found.")
+    return {"success": True, "role": updated}
+
+
+@app.post("/api/role-master/{role_id}/duplicate", status_code=status.HTTP_201_CREATED)
+def duplicate_role_master_endpoint(
+    role_id: int,
+    body: Optional[RoleMasterDuplicatePayload] = None,
+    current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    payload = body or RoleMasterDuplicatePayload()
+    try:
+        duplicated = duplicate_role_master(
+            role_id,
+            role_name=payload.role_name,
+            description=payload.description,
+            is_active=payload.is_active,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if not duplicated:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Role ID {role_id} not found.")
+    return {"success": True, "role": duplicated}
+
+
+@app.patch("/api/role-master/{role_id}/status")
+def set_role_master_status_endpoint(
+    role_id: int,
+    body: RoleMasterStatusPayload,
+    current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    try:
+        updated = set_role_master_status(
+            role_id,
+            is_active=body.is_active,
+            reassign_to_role_id=body.reassign_to_role_id,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except RoleAssignedError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": str(exc),
+                "assigned_user_count": exc.assigned_user_count,
+                "requires_reassignment": True,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if not updated:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Role ID {role_id} not found.")
+    return {"success": True, "role": updated}
+
+
+@app.delete("/api/role-master/{role_id}")
+def delete_role_master_endpoint(
+    role_id: int,
+    reassign_to_role_id: Optional[int] = Query(default=None),
+    current_user: AuthenticatedUser = Depends(require_super_admin),
+):
+    try:
+        deleted = delete_role_master(
+            role_id,
+            reassign_to_role_id=reassign_to_role_id,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except RoleAssignedError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": str(exc),
+                "assigned_user_count": exc.assigned_user_count,
+                "requires_reassignment": True,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Role ID {role_id} not found.")
+    return {"success": True, "deleted": True}
 
 
 @app.get("/api/users")
@@ -524,16 +755,20 @@ def create_user_endpoint(
             status.HTTP_409_CONFLICT,
             f"A user with email '{body.email}' already exists.",
         )
-    created = create_app_user(
-        full_name=body.full_name,
-        email=body.email,
-        role=body.role,
-        is_active=body.is_active,
-        custom_permissions=body.custom_permissions.model_dump() if body.custom_permissions else None,
-        supabase_user_id=body.supabase_user_id,
-        actor_user_id=current_user.user_id,
-        actor_email=current_user.email,
-    )
+    try:
+        created = create_app_user(
+            full_name=body.full_name,
+            email=body.email,
+            role=body.role,
+            role_id=body.role_id,
+            is_active=body.is_active,
+            custom_permissions=body.custom_permissions.model_dump() if body.custom_permissions else None,
+            supabase_user_id=body.supabase_user_id,
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return {"success": True, "user": created}
 
 
@@ -559,6 +794,7 @@ def update_user_endpoint(
             full_name=body.full_name,
             email=body.email,
             role=body.role,
+            role_id=body.role_id,
             is_active=body.is_active,
             custom_permissions=body.custom_permissions.model_dump() if body.custom_permissions else None,
             actor_user_id=current_user.user_id,
@@ -581,6 +817,7 @@ def change_user_role_endpoint(
         updated = update_app_user(
             app_user_id,
             role=body.role,
+            role_id=body.role_id,
             actor_user_id=current_user.user_id,
             actor_email=current_user.email,
         )
@@ -617,12 +854,15 @@ def update_user_permissions_endpoint(
 ):
     if not get_app_user_by_id(app_user_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"User ID {app_user_id} not found.")
-    updated = update_app_user(
-        app_user_id,
-        custom_permissions=body.model_dump(),
-        actor_user_id=current_user.user_id,
-        actor_email=current_user.email,
-    )
+    try:
+        updated = update_app_user(
+            app_user_id,
+            custom_permissions=body.model_dump(),
+            actor_user_id=current_user.user_id,
+            actor_email=current_user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return {"success": True, "user": updated}
 
 
@@ -633,6 +873,8 @@ def update_user_permissions_endpoint(
 class JobMasterPayload(BaseModel):
     job_title: str = Field(min_length=1, max_length=200)
     department: str = ""
+    employment_type: str = ""
+    location: str = ""
     min_experience: Optional[float] = Field(default=None, ge=0, le=60)
     max_experience: Optional[float] = Field(default=None, ge=0, le=60)
     job_overview: str = ""
@@ -1927,9 +2169,67 @@ def get_interview_scheduling_metadata(
     }
 
 
+class DirectAssignmentSchedulePayload(BaseModel):
+    job_master_id: int = Field(gt=0)
+    candidate_id: int = Field(gt=0)
+    workflow_id: int = Field(gt=0)
+    sequence_order: int = Field(ge=1, le=20)
+    interviewer_user_ids: List[str] = Field(min_length=1)
+    interview_date: str = Field(min_length=8, max_length=20)
+    start_time: str = Field(min_length=4, max_length=10)
+    duration_minutes: Optional[int] = Field(default=None, ge=5, le=480)
+    timezone: str = "UTC"
+    interview_mode: Literal["Online", "In-person", "Telephone"]
+    meeting_location: str = Field(min_length=1, max_length=500)
+    additional_instructions: str = ""
+    notes: str = ""
+
+
+@app.get("/api/interviews/assignment-options")
+def get_interview_assignment_options_endpoint(
+    job_master_id: Optional[int] = None,
+    _current_user: AuthenticatedUser = Depends(require_permission("manage_interviews")),
+):
+    data = get_interview_assignment_options(job_master_id=job_master_id)
+    return {"success": True, **data}
+
+
+@app.post("/api/interviews/assignments", status_code=status.HTTP_201_CREATED)
+def create_direct_interview_assignment_endpoint(
+    body: DirectAssignmentSchedulePayload,
+    current_user: AuthenticatedUser = Depends(require_permission("manage_interviews")),
+):
+    try:
+        scheduled = create_and_schedule_interview_assignment(
+            job_master_id=body.job_master_id,
+            candidate_id=body.candidate_id,
+            workflow_id=body.workflow_id,
+            sequence_order=body.sequence_order,
+            interviewer_user_ids=body.interviewer_user_ids,
+            interview_date=body.interview_date,
+            start_time=body.start_time,
+            duration_minutes=body.duration_minutes,
+            timezone_name=body.timezone,
+            interview_mode=body.interview_mode,
+            meeting_location=body.meeting_location,
+            additional_instructions=body.additional_instructions,
+            notes=body.notes,
+            actor_user_id=current_user.user_id,
+            actor_name=current_user.full_name or current_user.email or current_user.user_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    return {"success": True, "round": scheduled}
+
+
 @app.get("/api/interviews/assignments")
 def list_interview_assignments_endpoint(
     q: Optional[str] = None,
+    job_master_id: Optional[int] = None,
     job_title: Optional[str] = None,
     round_name: Optional[str] = None,
     interviewer_user_id: Optional[str] = None,
@@ -1940,6 +2240,7 @@ def list_interview_assignments_endpoint(
 ):
     data = list_interview_processes_with_rounds(
         q=q,
+        job_master_id=job_master_id,
         job_title=job_title,
         round_name=round_name,
         interviewer_user_id=interviewer_user_id,
@@ -2121,7 +2422,8 @@ def get_round_history_endpoint(
 
 
 class PreparationNotePayload(BaseModel):
-    notes: str = Field(default="", max_length=10000)
+    notes: str = Field(default="", max_length=15000)
+    conduct_data: Optional[Dict[str, Any]] = None
 
 
 class RoundLifecyclePayload(BaseModel):
@@ -2167,7 +2469,19 @@ def save_round_preparation_note_endpoint(
         author_user_id=current_user.user_id,
         author_name=current_user.full_name or current_user.email or current_user.user_id,
         notes=body.notes,
+        conduct_data=body.conduct_data,
     )
+    if body.conduct_data is not None:
+        audit_timeline_service.append_audit_log(
+            action="conduct_interview_notes_saved",
+            category="Interview Conduct",
+            entity_type="candidate_interview_round",
+            entity_id=str(round_instance_id),
+            actor_user_id=current_user.user_id,
+            actor_name=current_user.full_name or current_user.email or current_user.user_id,
+            reason="Saved conduct interview questions and preparation notes.",
+            source="Manual",
+        )
     return {"success": True, "note": saved}
 
 
@@ -2497,6 +2811,7 @@ class EvaluationCriterionPayload(BaseModel):
 
 
 class FeedbackSubmissionPayload(BaseModel):
+    feedback_mode: Optional[str] = None
     overall_rating: Optional[int] = None
     technical_rating: Optional[int] = None
     communication_rating: Optional[int] = None
@@ -2513,6 +2828,7 @@ class FeedbackSubmissionPayload(BaseModel):
     concerns_risks: str = ""
     questions_asked: str = ""
     candidate_responses: str = ""
+    supporting_evidence: str = ""
     additional_comments: str = ""
     recommended_next_steps: str = ""
     decision: str = ""
@@ -2778,6 +3094,44 @@ def get_candidate_interview_evaluation_endpoint(
         can_review_feedback=current_user.has_permission("review_feedback"),
     )
     return {"success": True, "interviewEvaluation": summary}
+
+
+@app.get("/api/candidates/{candidate_id}/consolidated-feedback")
+def get_candidate_consolidated_feedback_endpoint(
+    candidate_id: int,
+    current_user: AuthenticatedUser = Depends(
+        require_permission(
+            "review_feedback",
+            "approve_feedback",
+            "approve_final_hiring",
+            "finalize_hiring",
+            "manage_users",
+            "view_assigned_interviews",
+        )
+    ),
+):
+    candidate = get_candidate_by_id(candidate_id)
+    if not candidate:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Candidate with ID {candidate_id} not found.")
+    can_review_all = current_user.has_any_permission(
+        "review_feedback",
+        "approve_feedback",
+        "approve_final_hiring",
+        "finalize_hiring",
+        "manage_users",
+    )
+    try:
+        consolidated = get_candidate_consolidated_feedback(
+            candidate_id,
+            actor_user_id=current_user.user_id,
+            can_review_all=can_review_all,
+            can_view_approvals=can_review_all,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    if not consolidated:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Candidate with ID {candidate_id} not found.")
+    return {"success": True, "consolidated_feedback": consolidated}
 
 
 # -----------------------------------------------------------------------------
@@ -3146,6 +3500,8 @@ class FinalReviewDraftPayload(BaseModel):
     compensation_expectations: Optional[str] = Field(default=None, max_length=500)
     availability_notice_period: Optional[str] = Field(default=None, max_length=500)
     additional_considerations: Optional[str] = Field(default=None, max_length=3000)
+    management_comments: Optional[str] = Field(default=None, max_length=3000)
+    additional_notes: Optional[str] = Field(default=None, max_length=3000)
 
 
 class FinalRecommendationPayload(FinalReviewDraftPayload):
@@ -3563,6 +3919,11 @@ class AssistantChatPayload(BaseModel):
     conversation_id: Optional[int] = None
     candidate_id: Optional[int] = None
     job_master_id: Optional[int] = None
+    interview_round_id: Optional[int] = None
+    screen: Optional[str] = Field(default=None, max_length=64)
+    input_mode: Literal["text", "voice"] = "text"
+    active_draft: Optional[Dict[str, Any]] = None
+    active_drafts: Optional[Dict[str, Any]] = None
 
 
 class PrepareAssistantActionPayload(BaseModel):
@@ -3708,17 +4069,90 @@ def get_assistant_candidate_summary_endpoint(
     return {"success": True, "summary": summary}
 
 
+@app.get("/api/assistant/modules")
+def get_assistant_modules_endpoint(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    allowed = []
+    for key, meta in draft_adapters.MODULE_REGISTRY.items():
+        if meta.get("requires_super_admin") and current_user.role != "super_admin":
+            continue
+        req_perms = meta.get("required_permissions") or []
+        if not req_perms or current_user.has_any_permission(*req_perms):
+            allowed.append(meta)
+    return {
+        "success": True,
+        "lifecycle_statuses": list(draft_adapters.DRAFT_LIFECYCLE_STATUSES),
+        "modules": allowed,
+    }
+
+
+@app.get("/api/assistant/context")
+def get_assistant_context_endpoint(
+    screen: str = "",
+    candidate_id: Optional[int] = None,
+    job_master_id: Optional[int] = None,
+    interview_round_id: Optional[int] = None,
+    current_user: AuthenticatedUser = Depends(
+        require_permission(
+            "manage_candidates",
+            "manage_jobs",
+            "review_feedback",
+            "approve_candidates",
+            "approve_final_hiring",
+            "finalize_hiring",
+            "manage_interviews",
+            "view_assigned_interviews",
+            "manage_users",
+            "view_reports",
+            "manage_email_templates",
+            "manage_permissions",
+        )
+    ),
+):
+    try:
+        ctx = hiring_agents.build_assistant_context_bundle(
+            actor_user_id=current_user.user_id,
+            role=current_user.role,
+            role_name=current_user.role_name or current_user.role,
+            permissions=set(current_user.permissions),
+            screen=screen,
+            candidate_id=candidate_id,
+            job_master_id=job_master_id,
+            interview_round_id=interview_round_id,
+        )
+    except PermissionError as exc:
+        audit_timeline_service.append_audit_log(
+            action="unauthorized_access_blocked",
+            category="Security",
+            entity_type="assistant_context",
+            entity_id=str(candidate_id or interview_round_id or job_master_id or screen),
+            actor_user_id=current_user.user_id,
+            actor_name=current_user.full_name or current_user.email or current_user.user_id,
+            reason=str(exc),
+            source="System",
+        )
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    return {"success": True, "context": ctx}
+
+
 @app.post("/api/assistant/chat")
 def ask_assistant_endpoint(
     body: AssistantChatPayload,
     current_user: AuthenticatedUser = Depends(
         require_permission(
             "manage_candidates",
+            "manage_jobs",
             "review_feedback",
             "approve_candidates",
+            "approve_final_hiring",
             "finalize_hiring",
             "manage_interviews",
             "view_assigned_interviews",
+            "manage_users",
+            "view_reports",
+            "manage_email_templates",
+            "manage_permissions",
         )
     ),
 ):
@@ -3729,13 +4163,31 @@ def ask_assistant_endpoint(
             conversation_id=body.conversation_id,
             candidate_id=body.candidate_id,
             job_master_id=body.job_master_id,
+            interview_round_id=body.interview_round_id,
+            screen=body.screen,
+            input_mode=body.input_mode,
+            active_draft=body.active_draft,
+            active_drafts=body.active_drafts,
             actor_user_id=current_user.user_id,
             actor_name=current_user.full_name or current_user.email or current_user.user_id,
+            role=current_user.role,
+            role_name=current_user.role_name or current_user.role,
+            permissions=set(current_user.permissions),
             is_hr_or_admin=is_hr_or_admin,
             has_approve=current_user.has_permission("approve_final_hiring"),
             has_finalize=current_user.has_permission("finalize_hiring"),
         )
     except PermissionError as exc:
+        audit_timeline_service.append_audit_log(
+            action="unauthorized_access_blocked",
+            category="Security",
+            entity_type="assistant_chat",
+            entity_id=str(body.candidate_id or body.interview_round_id or body.job_master_id or body.conversation_id or ""),
+            actor_user_id=current_user.user_id,
+            actor_name=current_user.full_name or current_user.email or current_user.user_id,
+            reason=str(exc),
+            source="System",
+        )
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -3750,6 +4202,21 @@ def list_assistant_conversations_endpoint(
         "success": True,
         "conversations": hiring_agents.list_assistant_conversations(actor_user_id=current_user.user_id),
     }
+
+
+@app.delete("/api/assistant/conversations/{conversation_id}")
+def clear_assistant_conversation_endpoint(
+    conversation_id: int,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    cleared = hiring_agents.clear_assistant_conversation(
+        conversation_id,
+        actor_user_id=current_user.user_id,
+        actor_name=current_user.full_name or current_user.email or current_user.user_id,
+    )
+    if not cleared:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found or access denied.")
+    return {"success": True, "cleared": True, "conversation_id": conversation_id}
 
 
 @app.post("/api/assistant/actions/prepare", status_code=status.HTTP_201_CREATED)

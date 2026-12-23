@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   ShieldCheck,
   Search,
@@ -17,7 +17,9 @@ import {
   X,
   AlertTriangle,
   Award,
-  UserCheck
+  UserCheck,
+  Layers,
+  Sparkles
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
@@ -44,6 +46,8 @@ import {
 } from '../utils/approvals';
 import { hasAnyPermission } from '../utils/permissions';
 import { ResumePreviewModal } from './ShortlistModals';
+import DraftStatusBanner from './DraftStatusBanner';
+import ConsolidatedCandidateFeedbackPanel from './ConsolidatedCandidateFeedbackPanel';
 
 function formatTs(ts) {
   if (!ts) return '—';
@@ -235,7 +239,10 @@ export default function ApprovalCenterScreen({
   currentUser = null,
   onViewCandidate = null,
   onOpenAssignments = null,
-  onActivityChanged = null
+  onActivityChanged = null,
+  onSelectedCandidateChange = null,
+  assistantDraft = null,
+  onDiscardAssistantDraft = null
 }) {
   const [approvals, setApprovals] = useState([]);
   const [summary, setSummary] = useState({
@@ -279,6 +286,35 @@ export default function ApprovalCenterScreen({
   const [actionModal, setActionModal] = useState({ open: false, actionType: 'approve' });
   const [resumeTarget, setResumeTarget] = useState(null);
   const [progressBusy, setProgressBusy] = useState(false);
+  const [inlineCandId, setInlineCandId] = useState('');
+  const [inlineOpen, setInlineOpen] = useState(true);
+  const [inlineMode, setInlineMode] = useState(null);
+
+  const approvalCandidateOptions = useMemo(() => {
+    const map = new Map();
+    approvals.forEach((a) => {
+      if (!a.candidate_id) return;
+      if (!map.has(a.candidate_id)) {
+        map.set(a.candidate_id, {
+          candidateId: a.candidate_id,
+          candidateName: a.candidate_name || `Candidate #${a.candidate_id}`,
+          jobTitle: a.job_title || ''
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [approvals]);
+
+  useEffect(() => {
+    if (!approvalCandidateOptions.length) {
+      setInlineCandId('');
+      return;
+    }
+    const valid = approvalCandidateOptions.some((c) => String(c.candidateId) === String(inlineCandId));
+    if (!valid) {
+      setInlineCandId(String(approvalCandidateOptions[0].candidateId));
+    }
+  }, [approvalCandidateOptions, inlineCandId]);
 
   const canManageApprovals = hasAnyPermission(currentUser, ['review_feedback', 'manage_interviews']);
 
@@ -333,6 +369,19 @@ export default function ApprovalCenterScreen({
     loadApprovals();
   }, [loadApprovals]);
 
+  const lastApDraftRevRef = useRef('');
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) {
+      if (!assistantDraft) lastApDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastApDraftRevRef.current !== revKey && assistantDraft.data.feedback_id) {
+      lastApDraftRevRef.current = revKey;
+      openDetail(assistantDraft.data.feedback_id);
+    }
+  }, [assistantDraft]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const openDetail = async (feedbackId) => {
     setDetailState({ open: true, loading: true, data: null });
     try {
@@ -341,6 +390,9 @@ export default function ApprovalCenterScreen({
         canManageApprovals ? getAssignableApprovers().catch(() => []) : Promise.resolve([])
       ]);
       setDetailState({ open: true, loading: false, data: detail });
+      if (onSelectedCandidateChange && detail?.candidate_id) {
+        onSelectedCandidateChange({ id: detail.candidate_id, name: detail.candidate_name });
+      }
       if (Array.isArray(apList) && apList.length) setAssignableApprovers(apList);
       setAssignForm({
         open: false,
@@ -631,17 +683,15 @@ export default function ApprovalCenterScreen({
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <span
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                        getFeedbackStatusBadge(d.feedback_status).className
-                      }`}
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${getFeedbackStatusBadge(d.feedback_status).className
+                        }`}
                     >
                       {d.feedback_status}
                     </span>
                     {d.decision && (
                       <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                          getDecisionBadge(d.decision).className
-                        }`}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${getDecisionBadge(d.decision).className
+                          }`}
                       >
                         Decision: {d.decision}
                       </span>
@@ -735,9 +785,8 @@ export default function ApprovalCenterScreen({
                         <div className="flex justify-between items-center">
                           <span className="font-bold text-slate-900">{pf.interviewer_name}</span>
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                              getDecisionBadge(pf.decision).className
-                            }`}
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getDecisionBadge(pf.decision).className
+                              }`}
                           >
                             {pf.decision || 'Pending'}
                           </span>
@@ -751,6 +800,15 @@ export default function ApprovalCenterScreen({
                   </div>
                 </section>
               )}
+              {/* Consolidated Candidate Feedback Overview (Short View / Long View) */}
+              {d.candidate_id && (
+                <ConsolidatedCandidateFeedbackPanel
+                  candidateId={d.candidate_id}
+                  currentUser={currentUser}
+                  surface="approvals"
+                  compactHeader
+                />
+              )}
             </div>
 
             {/* Right Column: Approval Progress + Assign Approvers + Immutable Timeline */}
@@ -762,9 +820,8 @@ export default function ApprovalCenterScreen({
                     Approval Status & Progress
                   </h3>
                   <span
-                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                      getApprovalStatusBadge(d.approval_status).className
-                    }`}
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${getApprovalStatusBadge(d.approval_status).className
+                      }`}
                   >
                     {d.approval_status}
                   </span>
@@ -783,9 +840,8 @@ export default function ApprovalCenterScreen({
                         : ''}
                     </span>
                     <span
-                      className={`px-2 py-0.5 rounded border font-semibold ${
-                        getProgressionStatusBadge(d.progression_status).className
-                      }`}
+                      className={`px-2 py-0.5 rounded border font-semibold ${getProgressionStatusBadge(d.progression_status).className
+                        }`}
                     >
                       Progression: {d.progression_status}
                     </span>
@@ -866,11 +922,10 @@ export default function ApprovalCenterScreen({
                                     : [...p.approver_user_ids, ap.user_id]
                                 }))
                               }
-                              className={`px-2 py-1 rounded-lg text-[11px] font-medium border ${
-                                picked
-                                  ? 'bg-blue-600 text-white border-blue-600'
-                                  : 'bg-white text-slate-600 border-slate-200'
-                              }`}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-medium border ${picked
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white text-slate-600 border-slate-200'
+                                }`}
                             >
                               {picked && assignForm.approval_mode === 'sequential'
                                 ? `${idx + 1}. `
@@ -906,9 +961,8 @@ export default function ApprovalCenterScreen({
                           <div className="text-[10px] text-slate-500">{a.approver_email}</div>
                         </div>
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                            getApprovalStatusBadge(a.assignment_status).className
-                          }`}
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getApprovalStatusBadge(a.assignment_status).className
+                            }`}
                         >
                           {a.assignment_status}
                         </span>
@@ -1016,9 +1070,8 @@ export default function ApprovalCenterScreen({
                 key={card.id}
                 type="button"
                 onClick={() => setQuickFilter((prev) => (prev === card.id ? 'all' : card.id))}
-                className={`text-left p-3.5 rounded-xl border transition-all ${card.style} ${
-                  active ? 'ring-2 ring-blue-500/40 shadow-xs' : 'hover:shadow-xs'
-                }`}
+                className={`text-left p-3.5 rounded-xl border transition-all ${card.style} ${active ? 'ring-2 ring-blue-500/40 shadow-xs' : 'hover:shadow-xs'
+                  }`}
               >
                 <div className="text-[11px] font-semibold opacity-85">{card.label}</div>
                 <div className="text-xl font-bold mt-1">{card.value}</div>
@@ -1027,6 +1080,88 @@ export default function ApprovalCenterScreen({
           })}
         </div>
       </div>
+
+      {/* Consolidated Candidate View Quick Bar (Phase 12F) */}
+      {approvalCandidateOptions.length > 0 && (
+        <div
+          className="bg-gradient-to-r from-indigo-50 via-white to-blue-50 rounded-2xl border border-indigo-200 p-4 shadow-xs space-y-3"
+          data-testid="approvals-consolidated-bar"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                <Layers className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs sm:text-sm font-bold text-slate-900">
+                  Candidate Feedback Summary — Short View &amp; Long View
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  Inspect cross-round management summaries or detailed round-by-round evaluations before approving.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Select candidate for approval summary view"
+                value={inlineCandId}
+                onChange={(e) => setInlineCandId(e.target.value)}
+                className="px-3 py-1.5 rounded-xl border border-indigo-200 bg-white text-xs font-semibold text-slate-800"
+              >
+                {approvalCandidateOptions.map((c) => (
+                  <option key={c.candidateId} value={c.candidateId}>
+                    {c.candidateName} ({c.jobTitle})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setInlineMode('short');
+                  setInlineOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Short View
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInlineMode('long');
+                  setInlineOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white text-slate-800 border border-slate-300 hover:bg-slate-50"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                Long View
+              </button>
+              {inlineOpen && (
+                <button
+                  type="button"
+                  onClick={() => setInlineOpen(false)}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100"
+                >
+                  Hide
+                </button>
+              )}
+            </div>
+          </div>
+
+          {inlineOpen && inlineCandId && (
+            <div className="pt-2 border-t border-indigo-100">
+              <ConsolidatedCandidateFeedbackPanel
+                candidateId={Number(inlineCandId)}
+                currentUser={currentUser}
+                surface="approvals"
+                defaultViewMode={inlineMode}
+                onViewModeChange={setInlineMode}
+                compactHeader
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5 items-center text-xs">
@@ -1197,6 +1332,20 @@ export default function ApprovalCenterScreen({
                       <td className="py-3.5 pl-5 pr-3">
                         <div className="font-bold text-slate-900">{item.candidate_name}</div>
                         <div className="text-[11px] text-slate-500">{item.candidate_email}</div>
+                        {item.candidate_id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInlineCandId(String(item.candidate_id));
+                              setInlineMode('short');
+                              setInlineOpen(true);
+                            }}
+                            className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                          >
+                            <Layers className="w-3 h-3" />
+                            Short / Long View
+                          </button>
+                        )}
                       </td>
                       <td className="py-3.5 px-3 font-medium text-slate-800">{item.job_title}</td>
                       <td className="py-3.5 px-3">
@@ -1260,6 +1409,15 @@ export default function ApprovalCenterScreen({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+      {assistantDraft && assistantDraft.appliedToForm && (
+        <div className="mb-4">
+          <DraftStatusBanner
+            draft={assistantDraft}
+            actionHint="Review evaluation and manually confirm Approve, Hold, Request Changes, or Reject."
+            onDiscard={onDiscardAssistantDraft}
+          />
         </div>
       )}
     </div>

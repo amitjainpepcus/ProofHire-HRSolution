@@ -52,7 +52,13 @@ export default function InterviewWorkflowScreen({
   initialJobMasterId = null,
   initialMode = null,
   onClearInitialIntent,
-  onWorkflowChanged
+  onWorkflowChanged,
+  assistantDraft = null,
+  onAssistantDraftChange,
+  onDiscardAssistantDraft,
+  onAssistantDraftSaved,
+  onRegenerateDraftPart = null,
+  onOpenAssistant
 }) {
   const [workflows, setWorkflows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -80,8 +86,15 @@ export default function InterviewWorkflowScreen({
     onConfirmReplace: null
   });
   const [deactivateTarget, setDeactivateTarget] = useState(null);
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
   const [busyActionId, setBusyActionId] = useState(null);
+  const [regeneratingKey, setRegeneratingKey] = useState('');
+  const [manualBlankCreate, setManualBlankCreate] = useState(false);
   const [assignableApprovers, setAssignableApprovers] = useState([]);
+
+  const formRef = useRef(form);
+  formRef.current = form;
+  const lastSyncedDraftKeyRef = useRef('');
 
   const activeJobs = useMemo(
     () => (jobMasters || []).filter((j) => j.status === 'active'),
@@ -132,6 +145,48 @@ export default function InterviewWorkflowScreen({
     }
   }, [initialJobMasterId, initialMode, jobMasters]);
 
+  // Synchronize assistant structured draft into editable Workflow Builder without overwriting manual edits
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.data) {
+      lastSyncedDraftKeyRef.current = '';
+      return;
+    }
+    const syncKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastSyncedDraftKeyRef.current !== syncKey) {
+      lastSyncedDraftKeyRef.current = syncKey;
+      setManualBlankCreate(false);
+      setSelectedWorkflow(null);
+      setForm(assistantDraft.data);
+      setFormError('');
+      setMode('create');
+    }
+  }, [assistantDraft]);
+
+  const isEditingAssistantDraft = Boolean(assistantDraft && mode === 'create' && !manualBlankCreate);
+
+  const updateFormAndSync = useCallback(
+    (updater) => {
+      const nextForm = typeof updater === 'function' ? updater(formRef.current) : updater;
+      formRef.current = nextForm;
+      setForm(nextForm);
+      if (assistantDraft && mode === 'create' && onAssistantDraftChange) {
+        onAssistantDraftChange(nextForm);
+      }
+    },
+    [assistantDraft, mode, onAssistantDraftChange]
+  );
+
+  const handleConfirmDiscardDraft = () => {
+    setDiscardDraftConfirmOpen(false);
+    lastSyncedDraftKeyRef.current = '';
+    if (onDiscardAssistantDraft) {
+      onDiscardAssistantDraft();
+    }
+    setForm(workflowToForm(null));
+    setFormError('');
+    setMode('list');
+  };
+
   const filteredWorkflows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return workflows.filter((wf) => {
@@ -158,12 +213,26 @@ export default function InterviewWorkflowScreen({
   }, [workflows]);
 
   const startCreate = (presetJobId = '') => {
+    setManualBlankCreate(true);
     const base = workflowToForm(null);
     base.job_master_id = presetJobId ? String(presetJobId) : '';
     setSelectedWorkflow(null);
     setForm(base);
     setFormError('');
     setMode('create');
+  };
+
+  const handleRegeneratePart = async (type, roundIndex = null) => {
+    if (!onRegenerateDraftPart || regeneratingKey) return;
+    const key = type === 'round' ? `round-${roundIndex}` : 'workflow';
+    setRegeneratingKey(key);
+    try {
+      await onRegenerateDraftPart({ type, roundIndex, formData: formRef.current });
+    } catch (err) {
+      toast.error(err?.message || 'Could not regenerate workflow draft.');
+    } finally {
+      setRegeneratingKey('');
+    }
   };
 
   const openView = async (wf) => {
@@ -296,6 +365,7 @@ export default function InterviewWorkflowScreen({
       setPreviewState({ open: false, data: null, pendingAction: null });
       setConflictConfirm({ open: false, message: '', onConfirmReplace: null });
       setSelectedWorkflow(saved);
+      if (onAssistantDraftSaved) onAssistantDraftSaved(saved);
       await loadAllWorkflows();
       setMode('view');
     } catch (err) {
@@ -377,9 +447,9 @@ export default function InterviewWorkflowScreen({
     }
   };
 
-  // Round Builder Mutations
+  // Round Builder Mutations (synchronized with live Assistant Draft state)
   const addRound = () => {
-    setForm((prev) => {
+    updateFormAndSync((prev) => {
       const nextNum = prev.rounds.length + 1;
       return {
         ...prev,
@@ -395,14 +465,14 @@ export default function InterviewWorkflowScreen({
   };
 
   const updateRoundField = (idx, field, value) => {
-    setForm((prev) => {
+    updateFormAndSync((prev) => {
       const nextRounds = prev.rounds.map((r, i) => (i === idx ? { ...r, [field]: value } : r));
       return { ...prev, rounds: nextRounds };
     });
   };
 
   const updateRoundApprovalRule = (idx, patch) => {
-    setForm((prev) => {
+    updateFormAndSync((prev) => {
       const nextRounds = prev.rounds.map((r, i) =>
         i === idx
           ? {
@@ -442,7 +512,7 @@ export default function InterviewWorkflowScreen({
   };
 
   const toggleRoundDecisionOption = (idx, option) => {
-    setForm((prev) => {
+    updateFormAndSync((prev) => {
       const current = prev.rounds[idx]?.decision_options || [];
       const exists = current.includes(option);
       const updated = exists
@@ -461,7 +531,7 @@ export default function InterviewWorkflowScreen({
       setFormError('At least one interview round is required.');
       return;
     }
-    setForm((prev) => ({
+    updateFormAndSync((prev) => ({
       ...prev,
       rounds: prev.rounds
         .filter((_, i) => i !== idx)
@@ -471,7 +541,7 @@ export default function InterviewWorkflowScreen({
 
   const moveRound = (fromIdx, toIdx) => {
     if (toIdx < 0 || toIdx >= form.rounds.length || fromIdx === toIdx) return;
-    setForm((prev) => {
+    updateFormAndSync((prev) => {
       const next = [...prev.rounds];
       const [moved] = next.splice(fromIdx, 1);
       next.splice(toIdx, 0, moved);
@@ -539,6 +609,68 @@ export default function InterviewWorkflowScreen({
           </div>
         </div>
 
+        {isEditingAssistantDraft && (
+          <div
+            role="status"
+            aria-label="Assistant Workflow Draft Status"
+            className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-full bg-amber-200/80 text-amber-900 font-bold text-[11px]">
+                  Draft – Not Saved
+                </span>
+                <span className="font-semibold">
+                  Prepared by Hiring Workflow Assistant ({assistantDraft.draftId})
+                </span>
+                {assistantDraft.hasManualEdits && (
+                  <span className="px-2 py-0.5 rounded-full bg-white border border-amber-300 text-[10px] font-semibold text-amber-800">
+                    Manual edits synced
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-amber-900">
+                Review or edit fields below, or refine via chat. Nothing is stored in the database until you click Save as Draft or Review &amp; Activate.
+              </p>
+              {(assistantDraft.validation?.warnings || []).length > 0 && (
+                <p className="text-[11px] text-amber-800 font-medium">
+                  Note: {assistantDraft.validation.warnings.join(' ')}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onRegenerateDraftPart && (
+                <button
+                  type="button"
+                  onClick={() => handleRegeneratePart('workflow')}
+                  disabled={Boolean(regeneratingKey)}
+                  aria-label="Regenerate complete workflow"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${regeneratingKey === 'workflow' ? 'animate-spin' : ''}`} />
+                  Regenerate Workflow
+                </button>
+              )}
+              {onOpenAssistant && (
+                <button
+                  type="button"
+                  onClick={onOpenAssistant}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100"
+                >
+                  Refine in Assistant
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDiscardDraftConfirmOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50"
+              >
+                Discard Draft
+              </button>
+            </div>
+          </div>
+        )}
+
         {isEditing && selectedWorkflow.active_process_count > 0 && (
           <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-start gap-2.5">
             <Layers className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
@@ -588,7 +720,7 @@ export default function InterviewWorkflowScreen({
                 id="wf-name-input"
                 type="text"
                 value={form.name}
-                onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+                onChange={(e) => updateFormAndSync((p) => ({ ...p, name: e.target.value }))}
                 placeholder="e.g., Frontend Engineer Standard Hiring Flow"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
               />
@@ -601,7 +733,7 @@ export default function InterviewWorkflowScreen({
               <select
                 id="wf-job-select"
                 value={form.job_master_id}
-                onChange={(e) => setForm((p) => ({ ...p, job_master_id: e.target.value }))}
+                onChange={(e) => updateFormAndSync((p) => ({ ...p, job_master_id: e.target.value }))}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
               >
                 <option value="">Unassigned (Draft Template)</option>
@@ -622,7 +754,7 @@ export default function InterviewWorkflowScreen({
               id="wf-description-input"
               rows={2}
               value={form.description}
-              onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+              onChange={(e) => updateFormAndSync((p) => ({ ...p, description: e.target.value }))}
               placeholder="Explain the goal, target seniority, and evaluation expectations for this interview workflow..."
               className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
             />
@@ -637,7 +769,7 @@ export default function InterviewWorkflowScreen({
                 id="wf-change-note"
                 type="text"
                 value={form.change_note}
-                onChange={(e) => setForm((p) => ({ ...p, change_note: e.target.value }))}
+                onChange={(e) => updateFormAndSync((p) => ({ ...p, change_note: e.target.value }))}
                 placeholder="e.g., Added Coding Assessment round and updated passing criteria"
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs text-slate-900"
               />
@@ -698,6 +830,19 @@ export default function InterviewWorkflowScreen({
                 </div>
 
                 <div className="flex items-center gap-1">
+                  {mode === 'create' && onRegenerateDraftPart && (
+                    <button
+                      type="button"
+                      onClick={() => handleRegeneratePart('round', idx)}
+                      disabled={Boolean(regeneratingKey)}
+                      title="Regenerate this round"
+                      aria-label={`Regenerate round ${idx + 1}`}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 disabled:opacity-40"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${regeneratingKey === `round-${idx}` ? 'animate-spin' : ''}`} />
+                      <span className="hidden sm:inline">Regenerate</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => moveRound(idx, idx - 1)}
@@ -787,6 +932,7 @@ export default function InterviewWorkflowScreen({
                   </label>
                   <textarea
                     rows={2}
+                    aria-label={`Round ${idx + 1} description`}
                     value={round.description}
                     onChange={(e) => updateRoundField(idx, 'description', e.target.value)}
                     placeholder="Scope and objectives covered in this round..."
@@ -799,6 +945,7 @@ export default function InterviewWorkflowScreen({
                   </label>
                   <textarea
                     rows={2}
+                    aria-label={`Round ${idx + 1} instructions`}
                     value={round.interviewer_instructions}
                     onChange={(e) => updateRoundField(idx, 'interviewer_instructions', e.target.value)}
                     placeholder="Key areas to probe, focus topics, or rubric notes..."
@@ -811,6 +958,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} mandatory`}
                     checked={Boolean(round.is_mandatory)}
                     onChange={(e) => updateRoundField(idx, 'is_mandatory', e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
@@ -821,6 +969,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} approval required`}
                     checked={Boolean(round.approval_required)}
                     onChange={(e) => {
                       updateRoundField(idx, 'approval_required', e.target.checked);
@@ -834,6 +983,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} allow multiple interviewers`}
                     checked={Boolean(round.allow_multiple_interviewers)}
                     onChange={(e) => updateRoundField(idx, 'allow_multiple_interviewers', e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
@@ -844,6 +994,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} feedback mandatory`}
                     checked={Boolean(round.written_feedback_mandatory)}
                     onChange={(e) => updateRoundField(idx, 'written_feedback_mandatory', e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
@@ -854,6 +1005,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} decision mandatory`}
                     checked={Boolean(round.decision_mandatory)}
                     onChange={(e) => updateRoundField(idx, 'decision_mandatory', e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
@@ -864,6 +1016,7 @@ export default function InterviewWorkflowScreen({
                 <label className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label={`Round ${idx + 1} scoring enabled`}
                     checked={Boolean(round.scoring_enabled)}
                     onChange={(e) => updateRoundField(idx, 'scoring_enabled', e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
@@ -880,6 +1033,7 @@ export default function InterviewWorkflowScreen({
                     </label>
                     <input
                       type="number"
+                      aria-label={`Round ${idx + 1} passing score`}
                       min={0}
                       max={100}
                       value={round.min_passing_score}
@@ -896,6 +1050,7 @@ export default function InterviewWorkflowScreen({
                   </label>
                   <input
                     type="text"
+                    aria-label={`Round ${idx + 1} passing criteria`}
                     value={round.min_passing_criteria}
                     onChange={(e) => updateRoundField(idx, 'min_passing_criteria', e.target.value)}
                     placeholder="e.g., Clear communication and Pass recommendation"
@@ -1126,6 +1281,16 @@ export default function InterviewWorkflowScreen({
           onConfirm={() => conflictConfirm.onConfirmReplace && conflictConfirm.onConfirmReplace()}
           onCancel={() => setConflictConfirm({ open: false, message: '', onConfirmReplace: null })}
         />
+
+        <ConfirmModal
+          open={discardDraftConfirmOpen}
+          title="Discard unsaved assistant workflow draft?"
+          description="This discards the temporary AI-prepared workflow draft and any unsaved manual edits in the builder. Existing saved workflows in the database are unaffected."
+          confirmLabel="Discard Draft"
+          destructive
+          onConfirm={handleConfirmDiscardDraft}
+          onCancel={() => setDiscardDraftConfirmOpen(false)}
+        />
       </div>
     );
   }
@@ -1310,6 +1475,40 @@ export default function InterviewWorkflowScreen({
   // -------------------------------------------------------------------------
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      {assistantDraft && assistantDraft.data && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-200/80 text-amber-900 font-bold text-[11px]">
+              Draft – Not Saved
+            </span>
+            <span className="font-semibold">
+              Unsaved Assistant Draft: {assistantDraft.data.name || 'Untitled Draft'} ({assistantDraft.data.rounds?.length || 0} rounds)
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setManualBlankCreate(false);
+                setSelectedWorkflow(null);
+                setForm(assistantDraft.data);
+                setMode('create');
+              }}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700"
+            >
+              Resume Draft
+            </button>
+            <button
+              type="button"
+              onClick={() => setDiscardDraftConfirmOpen(true)}
+              className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50"
+            >
+              Discard Draft
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs">
           <div className="text-[11px] font-medium text-slate-500">Total Workflows</div>
@@ -1627,6 +1826,16 @@ export default function InterviewWorkflowScreen({
         loading={Boolean(deactivateTarget && busyActionId === deactivateTarget.id)}
         onConfirm={handleConfirmDeactivate}
         onCancel={() => setDeactivateTarget(null)}
+      />
+
+      <ConfirmModal
+        open={discardDraftConfirmOpen}
+        title="Discard unsaved assistant workflow draft?"
+        description="This discards the temporary AI-prepared workflow draft and any unsaved manual edits. Existing saved workflows in the database are unaffected."
+        confirmLabel="Discard Draft"
+        destructive
+        onConfirm={handleConfirmDiscardDraft}
+        onCancel={() => setDiscardDraftConfirmOpen(false)}
       />
     </div>
   );

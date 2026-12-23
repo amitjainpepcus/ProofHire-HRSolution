@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ArrowLeft,
   Sparkles,
@@ -180,6 +180,10 @@ export default function JobMasterForm({
   initialForm,
   isEditing = false,
   saving = false,
+  draftMeta = null,
+  onFormChange,
+  onManualDirtyChange,
+  onDiscardDraft,
   onSave,
   onCancel
 }) {
@@ -187,9 +191,28 @@ export default function JobMasterForm({
   const [errors, setErrors] = useState({});
   const [generating, setGenerating] = useState(false);
   const [aiDraftMeta, setAiDraftMeta] = useState(null);
+  const syncedDraftRevRef = useRef(draftMeta?.revisionKey || '');
+
+  useEffect(() => {
+    const revKey = draftMeta?.revisionKey || '';
+    if (!revKey) {
+      syncedDraftRevRef.current = '';
+      return;
+    }
+    if (syncedDraftRevRef.current !== revKey) {
+      syncedDraftRevRef.current = revKey;
+      setForm(initialForm || emptyJobMasterForm());
+      setErrors({});
+    }
+  }, [draftMeta?.revisionKey, initialForm]);
+
+  const suggestedSet = new Set(Array.isArray(draftMeta?.suggestedFields) ? draftMeta.suggestedFields : []);
 
   const setField = (key, value) => {
-    setForm((prev) => ({ ...prev, [key]: value }));
+    const nextForm = { ...form, [key]: value };
+    setForm(nextForm);
+    if (onFormChange) onFormChange(nextForm);
+    if (onManualDirtyChange) onManualDirtyChange(true);
     if (errors[key]) {
       setErrors((prev) => {
         const next = { ...prev };
@@ -322,6 +345,49 @@ export default function JobMasterForm({
         </div>
       </div>
 
+      {draftMeta && (
+        <div
+          role="status"
+          aria-label="Job Master Assistant Draft Status"
+          className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-200/80 text-amber-900 font-bold text-[11px]">
+                Draft – Not Saved
+              </span>
+              <span className="font-semibold">
+                Populated from Hiring Workflow Assistant ({draftMeta.draftId})
+              </span>
+              {draftMeta.hasManualEdits && (
+                <span className="px-2 py-0.5 rounded-full bg-white border border-amber-300 text-[10px] font-semibold text-amber-800">
+                  Manual edits synced
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-amber-900">
+              <strong>Draft successfully applied. Please review and edit the job details before saving.</strong>{' '}
+              This job is not saved in the database until you click{' '}
+              <strong>{isEditing ? 'Save Changes' : 'Save Job Master'}</strong>.
+            </p>
+            {(draftMeta.warnings || []).length > 0 && (
+              <p className="text-[11px] text-amber-800 font-medium">
+                {draftMeta.warnings.join(' ')}
+              </p>
+            )}
+          </div>
+          {onDiscardDraft && (
+            <button
+              type="button"
+              onClick={onDiscardDraft}
+              className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50"
+            >
+              Discard Draft
+            </button>
+          )}
+        </div>
+      )}
+
       {aiDraftMeta && (
         <div className="p-3.5 px-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-center gap-2.5">
           <CheckCircle2 className="w-4 h-4 text-blue-600 flex-shrink-0" />
@@ -428,6 +494,41 @@ export default function JobMasterForm({
           </p>
         )}
 
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="jm-employment-type" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Employment Type
+            </label>
+            <select
+              id="jm-employment-type"
+              value={form.employment_type || ''}
+              onChange={(e) => setField('employment_type', e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+            >
+              <option value="">Not specified (select if applicable)</option>
+              <option value="Full-Time">Full-Time</option>
+              <option value="Part-Time">Part-Time</option>
+              <option value="Contract">Contract</option>
+              <option value="Internship">Internship</option>
+              <option value="Temporary">Temporary</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="jm-location" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Location
+            </label>
+            <input
+              id="jm-location"
+              type="text"
+              value={form.location || ''}
+              onChange={(e) => setField('location', e.target.value)}
+              placeholder="e.g. Remote, Hybrid, or City (left blank unless specified)"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+            />
+          </div>
+        </div>
+
         <div className="flex items-center gap-3 pt-1">
           <span className="text-xs font-semibold text-slate-700">Job Status:</span>
           <div className="inline-flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
@@ -463,7 +564,12 @@ export default function JobMasterForm({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <div>
             <label htmlFor="jm-overview" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Job Overview
+              Job Overview{' '}
+              {suggestedSet.has('job_overview') && (
+                <span className="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                  Suggested
+                </span>
+              )}
             </label>
             <textarea
               id="jm-overview"
@@ -477,7 +583,12 @@ export default function JobMasterForm({
 
           <div>
             <label htmlFor="jm-desc" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Job Description
+              Job Description{' '}
+              {suggestedSet.has('job_description') && (
+                <span className="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                  Suggested
+                </span>
+              )}
             </label>
             <textarea
               id="jm-desc"
@@ -517,10 +628,14 @@ export default function JobMasterForm({
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
           <BulletListEditor
-            label="Required Qualifications"
+            label={
+              suggestedSet.has('required_qualifications')
+                ? 'Required Qualifications / Education (Suggested)'
+                : 'Required Qualifications / Education'
+            }
             items={form.required_qualifications}
             onChange={(vals) => setField('required_qualifications', vals)}
-            placeholder="Add a required qualification and press Enter..."
+            placeholder="Add a required qualification/education and press Enter..."
           />
 
           <BulletListEditor

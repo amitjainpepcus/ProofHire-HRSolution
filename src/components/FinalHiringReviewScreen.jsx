@@ -40,7 +40,8 @@ import {
   recordFinalDecision,
   resumeFinalReview,
   requestAdditionalInterviewFromFinalReview,
-  compareFinalReviewCandidates
+  compareFinalReviewCandidates,
+  getFeedbackReviewList
 } from '../services/api';
 import {
   FINAL_REVIEW_STATUS_OPTIONS,
@@ -55,6 +56,8 @@ import { hasPermission } from '../utils/permissions';
 import { ResumePreviewModal } from './ShortlistModals';
 import PrepareEmailModal from './PrepareEmailModal';
 import CandidateTimelinePanel from './CandidateTimelinePanel';
+import DraftStatusBanner from './DraftStatusBanner';
+import ConsolidatedCandidateFeedbackPanel from './ConsolidatedCandidateFeedbackPanel';
 
 function formatTs(ts) {
   if (!ts) return '—';
@@ -65,6 +68,8 @@ function formatTs(ts) {
 
 const EMPTY_FORM = {
   final_review_comments: '',
+  management_comments: '',
+  additional_notes: '',
   overall_suitability: '',
   role_specific_suitability: '',
   experience_suitability: '',
@@ -262,11 +267,15 @@ function FinalDecisionModal({
   candidateName,
   approvers,
   initialComment = '',
+  initialManagementComments = '',
+  initialAdditionalNotes = '',
   onConfirm,
   onClose
 }) {
   const [comment, setComment] = useState(initialComment);
   const [reason, setReason] = useState('');
+  const [managementComments, setManagementComments] = useState(initialManagementComments);
+  const [additionalNotes, setAdditionalNotes] = useState(initialAdditionalNotes);
   const [rejectionCategory, setRejectionCategory] = useState(FINAL_REJECTION_CATEGORIES[0]);
   const [talentNotes, setTalentNotes] = useState('');
   const [mgmtUserId, setMgmtUserId] = useState('');
@@ -282,6 +291,8 @@ function FinalDecisionModal({
     if (open) {
       setComment(initialComment || '');
       setReason('');
+      setManagementComments(initialManagementComments || '');
+      setAdditionalNotes(initialAdditionalNotes || '');
       setRejectionCategory(FINAL_REJECTION_CATEGORIES[0]);
       setTalentNotes('');
       setMgmtUserId(approvers?.[0]?.user_id || '');
@@ -292,7 +303,7 @@ function FinalDecisionModal({
       setApprovalRequired(true);
       setErr('');
     }
-  }, [open, mode, initialComment, approvers]);
+  }, [open, mode, initialComment, initialManagementComments, initialAdditionalNotes, approvers]);
 
   if (!open) return null;
 
@@ -335,6 +346,8 @@ function FinalDecisionModal({
         mode,
         comment: comment.trim(),
         reason: reason.trim(),
+        managementComments: managementComments.trim(),
+        additionalNotes: additionalNotes.trim(),
         rejectionCategory,
         talentNotes: talentNotes.trim(),
         mgmtUserId,
@@ -512,6 +525,35 @@ function FinalDecisionModal({
             </div>
           )}
 
+          {(isSelect || isReject || isPool || isHold) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Management Comments</label>
+                <textarea
+                  rows={2}
+                  value={managementComments}
+                  onChange={(e) => setManagementComments(e.target.value)}
+                  placeholder="Optional management sign-off note..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Additional Notes</label>
+                <textarea
+                  rows={2}
+                  value={additionalNotes}
+                  onChange={(e) => setAdditionalNotes(e.target.value)}
+                  placeholder="Optional onboarding / follow-up notes..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+            <strong>Manual Confirmation Required:</strong> Recording <strong>{mode}</strong> updates the official Final Hiring Review record and audit timeline.
+          </div>
+
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
             <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 font-semibold">
               Cancel
@@ -519,13 +561,12 @@ function FinalDecisionModal({
             <button
               type="submit"
               disabled={busy}
-              className={`px-4 py-2 rounded-xl text-white font-semibold disabled:opacity-60 ${
-                isReject || mode === 'Reject Approval'
+              className={`px-4 py-2 rounded-xl text-white font-semibold disabled:opacity-60 ${isReject || mode === 'Reject Approval'
                   ? 'bg-rose-600 hover:bg-rose-700'
                   : isSelect || mode === 'Approve'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-blue-600 hover:bg-blue-700'
-              }`}
+                }`}
             >
               {busy ? 'Processing...' : `Confirm ${mode}`}
             </button>
@@ -539,7 +580,12 @@ function FinalDecisionModal({
 export default function FinalHiringReviewScreen({
   currentUser,
   onOpenAssignments,
-  onActivityChanged
+  onActivityChanged,
+  onSelectedCandidateChange = null,
+  assistantDraft = null,
+  onAssistantDraftChange = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null
 }) {
   const [loading, setLoading] = useState(true);
   const [rows, setRows] = useState([]);
@@ -573,6 +619,10 @@ export default function FinalHiringReviewScreen({
   const [quickFilter, setQuickFilter] = useState('all');
 
   // Detail & Compare views
+  const [awaitingApprovalCandidates, setAwaitingApprovalCandidates] = useState([]);
+  const [previewCandId, setPreviewCandId] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewMode, setPreviewMode] = useState(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -622,7 +672,8 @@ export default function FinalHiringReviewScreen({
         quick_filter: quickFilter
       });
       if (!isMountedRef.current) return;
-      setRows(data.reviews || []);
+      const eligibleRows = data.reviews || [];
+      setRows(eligibleRows);
       if (data.summary) setSummary(data.summary);
       setFilterMeta({
         job_titles: data.job_titles || [],
@@ -630,6 +681,36 @@ export default function FinalHiringReviewScreen({
         candidates: data.candidates || []
       });
       if (data.approval_config) setApprovalConfig(data.approval_config);
+
+      if (eligibleRows.length === 0) {
+        try {
+          const rev = await getFeedbackReviewList({});
+          const byCand = new Map();
+          (rev?.rounds || []).forEach((rd) => {
+            if (!rd.candidate_id || Number(rd.submitted_count || 0) <= 0) return;
+            const prev = byCand.get(rd.candidate_id) || {
+              candidateId: rd.candidate_id,
+              candidateName: rd.candidate_name || `Candidate #${rd.candidate_id}`,
+              jobTitle: rd.job_title || '',
+              submittedCount: 0
+            };
+            prev.submittedCount += Number(rd.submitted_count || 0);
+            byCand.set(rd.candidate_id, prev);
+          });
+          const pendingList = Array.from(byCand.values());
+          if (isMountedRef.current) {
+            setAwaitingApprovalCandidates(pendingList);
+            if (pendingList.length > 0) {
+              setPreviewCandId((prev) => prev || String(pendingList[0].candidateId));
+              setPreviewOpen((prev) => prev || true);
+            }
+          }
+        } catch (e) {
+          // ignore if caller lacks feedback review scope
+        }
+      } else {
+        setAwaitingApprovalCandidates([]);
+      }
     } catch (err) {
       if (isMountedRef.current) toast.error(err?.message || 'Failed to load Final Hiring Review.');
     } finally {
@@ -659,6 +740,8 @@ export default function FinalHiringReviewScreen({
     const fr = d?.final_review || {};
     setEvalForm({
       final_review_comments: fr.final_review_comments || '',
+      management_comments: fr.management_review_comments || '',
+      additional_notes: fr.additional_considerations || '',
       overall_suitability: fr.overall_suitability || '',
       role_specific_suitability: fr.role_specific_suitability || '',
       experience_suitability: fr.experience_suitability || '',
@@ -670,22 +753,53 @@ export default function FinalHiringReviewScreen({
       additional_considerations: fr.additional_considerations || ''
     });
     setAssigneeId(fr.assigned_reviewer_id || '');
-  }, []);
+    if (d?.candidate && onSelectedCandidateChange) {
+      onSelectedCandidateChange({ id: d.candidate.id, name: d.candidate.name });
+    }
+  }, [onSelectedCandidateChange]);
 
-  const openCandidateDetail = async (candidateId, tab = 'overview') => {
+  const lastFinalDraftRevRef = useRef('');
+
+  const openCandidateDetail = async (candidateId, tab = 'overview', draftOverride = null) => {
     setSelectedCandidateId(candidateId);
     setComparisonData(null);
     setActiveTab(tab);
     setLoadingDetail(true);
     try {
       const d = await getFinalReviewDetail(candidateId);
-      if (isMountedRef.current) hydrateDetail(d);
+      if (isMountedRef.current) {
+        hydrateDetail(d);
+        if (draftOverride) {
+          setEvalForm((prev) => ({
+            ...prev,
+            final_review_comments: draftOverride.final_review_comments || prev.final_review_comments,
+            additional_considerations: draftOverride.additional_considerations || prev.additional_considerations,
+            compensation_expectations: draftOverride.compensation_expectations || prev.compensation_expectations,
+            availability_notice_period: draftOverride.availability_notice_period || prev.availability_notice_period
+          }));
+        }
+      }
     } catch (err) {
       if (isMountedRef.current) toast.error(err?.message || 'Failed to load candidate final profile.');
     } finally {
       if (isMountedRef.current) setLoadingDetail(false);
     }
   };
+
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) {
+      if (!assistantDraft) lastFinalDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastFinalDraftRevRef.current !== revKey) {
+      lastFinalDraftRevRef.current = revKey;
+      const cid = assistantDraft.data.candidate_id ? Number(assistantDraft.data.candidate_id) : null;
+      if (cid) {
+        openCandidateDetail(cid, 'final-review', assistantDraft.data);
+      }
+    }
+  }, [assistantDraft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleCompareCandidate = (cid) => {
     setSelectedCompareIds((prev) =>
@@ -737,6 +851,7 @@ export default function FinalHiringReviewScreen({
       const d = await saveFinalReviewDraft(selectedCandidateId, evalForm);
       hydrateDetail(d);
       toast.success('Final review draft saved.');
+      if (assistantDraft && onAssistantDraftSaved) onAssistantDraftSaved();
       await loadList();
       if (onActivityChanged) onActivityChanged();
     } catch (err) {
@@ -752,6 +867,8 @@ export default function FinalHiringReviewScreen({
       mode,
       comment,
       reason,
+      managementComments,
+      additionalNotes,
       rejectionCategory,
       talentNotes,
       mgmtUserId,
@@ -769,6 +886,8 @@ export default function FinalHiringReviewScreen({
         decision_type: mode,
         comment: comment || evalForm.final_review_comments,
         reason,
+        management_comments: managementComments || evalForm.management_comments,
+        additional_notes: additionalNotes || evalForm.additional_notes,
         rejection_category: rejectionCategory,
         talent_pool_notes: talentNotes
       });
@@ -1053,6 +1172,17 @@ export default function FinalHiringReviewScreen({
           </div>
         ) : (
           <>
+            {assistantDraft && assistantDraft.appliedToForm && (
+              <DraftStatusBanner
+                draft={assistantDraft}
+                actionHint="Final Hiring Report draft populated in Final Review & Decision tab. Edit fields and click Save Review Draft or record your manual decision."
+                onDiscard={() => {
+                  lastFinalDraftRevRef.current = '';
+                  if (onDiscardAssistantDraft) onDiscardAssistantDraft();
+                }}
+              />
+            )}
+
             {/* Profile Header */}
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div>
@@ -1102,11 +1232,10 @@ export default function FinalHiringReviewScreen({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${
-                    activeTab === tab.id
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${activeTab === tab.id
                       ? 'bg-blue-600 text-white shadow-xs'
                       : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-                  }`}
+                    }`}
                 >
                   {tab.label}
                 </button>
@@ -1115,103 +1244,112 @@ export default function FinalHiringReviewScreen({
 
             {/* Tab 1: Overview & Consolidated Summary */}
             {activeTab === 'overview' && (
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 text-xs">
-                  <h3 className="text-sm font-bold text-slate-900">Candidate Information</h3>
-                  <div className="space-y-1.5 text-slate-700">
-                    <p><span className="font-semibold">Applied Job:</span> {cand.job_title}</p>
-                    <p><span className="font-semibold">Department:</span> {cand.department || 'Not specified'}</p>
-                    <p><span className="font-semibold">Application Date:</span> {formatTs(cand.application_date)}</p>
-                    <p><span className="font-semibold">Experience:</span> {cand.experience_years ?? 'Not specified'} years</p>
-                    <p><span className="font-semibold">Education:</span> {cand.education?.degree || cand.education?.institution || 'Not specified'}</p>
-                    <p><span className="font-semibold">Shortlist Status:</span> {cand.shortlist_status}</p>
-                  </div>
-                  <div>
-                    <p className="font-semibold text-slate-700 mb-1.5">Extracted Skills</p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(cand.skills || []).length ? (
-                        cand.skills.map((s) => (
-                          <span key={s} className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px]">{s}</span>
-                        ))
-                      ) : (
-                        <span className="text-slate-400 italic">No skills listed</span>
-                      )}
+              <div className="space-y-5">
+                <ConsolidatedCandidateFeedbackPanel
+                  candidateId={cand.id}
+                  consolidatedFeedback={detail.consolidated_feedback}
+                  currentUser={currentUser}
+                  surface="final-review"
+                />
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                  <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 text-xs">
+                    <h3 className="text-sm font-bold text-slate-900">Candidate Information</h3>
+                    <div className="space-y-1.5 text-slate-700">
+                      <p><span className="font-semibold">Applied Job:</span> {cand.job_title}</p>
+                      <p><span className="font-semibold">Department:</span> {cand.department || 'Not specified'}</p>
+                      <p><span className="font-semibold">Application Date:</span> {formatTs(cand.application_date)}</p>
+                      <p><span className="font-semibold">Experience:</span> {cand.experience_years ?? 'Not specified'} years</p>
+                      <p><span className="font-semibold">Education:</span> {cand.education?.degree || cand.education?.institution || 'Not specified'}</p>
+                      <p><span className="font-semibold">Shortlist Status:</span> {cand.shortlist_status}</p>
                     </div>
-                  </div>
-                </div>
-
-                <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-4 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-sm font-bold text-slate-900">Overall Interview Summary</h3>
-                    <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">
-                      Analytical summary only — human decision required
-                    </span>
-                  </div>
-
-                  {ivs.has_missing_feedback && (
-                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
-                      <strong>Missing Feedback:</strong> {(ivs.missing_feedback_rounds || []).join(', ')}
-                    </div>
-                  )}
-                  {ivs.has_conflicting_assessments && (
-                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1">
-                      <strong>Conflicting Interviewer Assessments Detected:</strong>
-                      {(ivs.conflicting_assessments || []).map((ca, i) => (
-                        <p key={i}>{ca.round_name}: {ca.details}</p>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                    {[
-                      ['Overall Rating', ivs.averages?.overall_rating],
-                      ['Technical / Role', ivs.averages?.technical_rating],
-                      ['Communication', ivs.averages?.communication_rating],
-                      ['Problem-Solving', ivs.averages?.problem_solving_rating],
-                      ['Experience', ivs.averages?.experience_rating],
-                      ['Professionalism', ivs.averages?.professionalism_rating]
-                    ].map(([lbl, val]) => (
-                      <div key={lbl} className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                        <p className="text-[11px] text-slate-500">{lbl}</p>
-                        <p className="text-base font-bold text-slate-900 mt-0.5">{val != null ? `${val} / 5` : '—'}</p>
-                      </div>
-                    ))}
-                  </div>
-
-                  {ivs.skill_performance?.length > 0 && (
                     <div>
-                      <p className="font-bold text-slate-800 mb-1.5">Skill-wise Interview Performance</p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {ivs.skill_performance.map((sp) => (
-                          <div key={sp.skill} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
-                            <span className="font-semibold text-slate-700">{sp.skill}</span>
-                            <span className="font-bold text-slate-900">{sp.avg_rating != null ? `${sp.avg_rating}/5` : 'Rated'}</span>
-                          </div>
+                      <p className="font-semibold text-slate-700 mb-1.5">Extracted Skills</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(cand.skills || []).length ? (
+                          cand.skills.map((s) => (
+                            <span key={s} className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px]">{s}</span>
+                          ))
+                        ) : (
+                          <span className="text-slate-400 italic">No skills listed</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-slate-900">Overall Interview Summary</h3>
+                      <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">
+                        Analytical summary only — human decision required
+                      </span>
+                    </div>
+
+                    {ivs.has_missing_feedback && (
+                      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                        <strong>Missing Feedback:</strong> {(ivs.missing_feedback_rounds || []).join(', ')}
+                      </div>
+                    )}
+                    {ivs.has_conflicting_assessments && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1">
+                        <strong>Conflicting Interviewer Assessments Detected:</strong>
+                        {(ivs.conflicting_assessments || []).map((ca, i) => (
+                          <p key={i}>{ca.round_name}: {ca.details}</p>
                         ))}
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1">
-                      <p className="font-bold text-emerald-900">Strengths Across Rounds</p>
-                      {(ivs.strengths_across_rounds || []).length ? (
-                        ivs.strengths_across_rounds.map((s, idx) => (
-                          <p key={idx} className="text-emerald-900">• <strong>{s.round_name}:</strong> {s.text}</p>
-                        ))
-                      ) : <p className="text-slate-500 italic">No strengths noted.</p>}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      {[
+                        ['Overall Rating', ivs.averages?.overall_rating],
+                        ['Technical / Role', ivs.averages?.technical_rating],
+                        ['Communication', ivs.averages?.communication_rating],
+                        ['Problem-Solving', ivs.averages?.problem_solving_rating],
+                        ['Experience', ivs.averages?.experience_rating],
+                        ['Professionalism', ivs.averages?.professionalism_rating]
+                      ].map(([lbl, val]) => (
+                        <div key={lbl} className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                          <p className="text-[11px] text-slate-500">{lbl}</p>
+                          <p className="text-base font-bold text-slate-900 mt-0.5">{val != null ? `${val} / 5` : '—'}</p>
+                        </div>
+                      ))}
                     </div>
-                    <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-1">
-                      <p className="font-bold text-amber-900">Repeated Improvement Areas &amp; Concerns</p>
-                      {(ivs.repeated_improvement_areas || []).map((ia, idx) => (
-                        <p key={idx} className="text-amber-900">• {ia.text} ({ia.count}x)</p>
-                      ))}
-                      {(ivs.concerns || []).map((cn, idx) => (
-                        <p key={`cn-${idx}`} className="text-rose-800">! {cn.round_name}: {cn.text}</p>
-                      ))}
-                      {!ivs.repeated_improvement_areas?.length && !ivs.concerns?.length && (
-                        <p className="text-slate-500 italic">No major concerns recorded.</p>
-                      )}
+
+                    {ivs.skill_performance?.length > 0 && (
+                      <div>
+                        <p className="font-bold text-slate-800 mb-1.5">Skill-wise Interview Performance</p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {ivs.skill_performance.map((sp) => (
+                            <div key={sp.skill} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+                              <span className="font-semibold text-slate-700">{sp.skill}</span>
+                              <span className="font-bold text-slate-900">{sp.avg_rating != null ? `${sp.avg_rating}/5` : 'Rated'}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1">
+                        <p className="font-bold text-emerald-900">Strengths Across Rounds</p>
+                        {(ivs.strengths_across_rounds || []).length ? (
+                          ivs.strengths_across_rounds.map((s, idx) => (
+                            <p key={idx} className="text-emerald-900">• <strong>{s.round_name}:</strong> {s.text}</p>
+                          ))
+                        ) : <p className="text-slate-500 italic">No strengths noted.</p>}
+                      </div>
+                      <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-1">
+                        <p className="font-bold text-amber-900">Repeated Improvement Areas &amp; Concerns</p>
+                        {(ivs.repeated_improvement_areas || []).map((ia, idx) => (
+                          <p key={idx} className="text-amber-900">• {ia.text} ({ia.count}x)</p>
+                        ))}
+                        {(ivs.concerns || []).map((cn, idx) => (
+                          <p key={`cn-${idx}`} className="text-rose-800">! {cn.round_name}: {cn.text}</p>
+                        ))}
+                        {!ivs.repeated_improvement_areas?.length && !ivs.concerns?.length && (
+                          <p className="text-slate-500 italic">No major concerns recorded.</p>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1343,6 +1481,14 @@ export default function FinalHiringReviewScreen({
             {/* Tab 4: Final Review Evaluation & Decision (Sections 3, 4, 5) */}
             {activeTab === 'final-review' && (
               <div className="space-y-5">
+                {/* Consolidated Short / Long Feedback Reference directly prior to decision */}
+                <ConsolidatedCandidateFeedbackPanel
+                  candidateId={cand.id}
+                  consolidatedFeedback={detail.consolidated_feedback}
+                  currentUser={currentUser}
+                  surface="final-review"
+                  compactHeader
+                />
                 {/* Reviewer Assignment & Final Approval Status */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5 text-xs">
@@ -1511,12 +1657,23 @@ export default function FinalHiringReviewScreen({
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">Additional Considerations</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Management Comments</label>
+                      <textarea
+                        rows={3}
+                        value={evalForm.management_comments}
+                        disabled={isTerminal}
+                        onChange={(e) => setEvalForm((p) => ({ ...p, management_comments: e.target.value }))}
+                        placeholder="Management summary or leadership comments..."
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Additional Notes &amp; Considerations</label>
                       <textarea
                         rows={3}
                         value={evalForm.additional_considerations}
                         disabled={isTerminal}
-                        onChange={(e) => setEvalForm((p) => ({ ...p, additional_considerations: e.target.value }))}
+                        onChange={(e) => setEvalForm((p) => ({ ...p, additional_considerations: e.target.value, additional_notes: e.target.value }))}
                         className="w-full px-3 py-2 rounded-xl border border-slate-200"
                       />
                     </div>
@@ -1687,6 +1844,8 @@ export default function FinalHiringReviewScreen({
           candidateName={cand.name || ''}
           approvers={approvers}
           initialComment={evalForm.final_review_comments}
+          initialManagementComments={evalForm.management_comments}
+          initialAdditionalNotes={evalForm.additional_considerations || evalForm.additional_notes}
           onConfirm={handleModalConfirm}
           onClose={() => setModalMode(null)}
         />
@@ -1773,9 +1932,8 @@ export default function FinalHiringReviewScreen({
               key={card.key}
               type="button"
               onClick={() => setQuickFilter((prev) => (prev === card.key ? 'all' : card.key))}
-              className={`p-3.5 rounded-2xl border text-left transition-all ${card.tone} ${
-                active ? 'ring-2 ring-blue-600 shadow-sm' : 'hover:shadow-xs'
-              }`}
+              className={`p-3.5 rounded-2xl border text-left transition-all ${card.tone} ${active ? 'ring-2 ring-blue-600 shadow-sm' : 'hover:shadow-xs'
+                }`}
             >
               <p className="text-[11px] font-semibold opacity-80">{card.label}</p>
               <p className="text-xl font-bold mt-1">{card.value}</p>
@@ -1900,12 +2058,81 @@ export default function FinalHiringReviewScreen({
             <p className="text-xs text-slate-500 mt-2">Loading eligible candidates...</p>
           </div>
         ) : rows.length === 0 ? (
-          <div className="p-12 text-center space-y-2">
-            <Users className="w-8 h-8 text-slate-300 mx-auto" />
-            <p className="text-sm font-semibold text-slate-700">No candidates ready for Final Hiring Review</p>
-            <p className="text-xs text-slate-500">
-              Candidates appear once all configured interview rounds are completed and required Part 7 approvals are Approved.
-            </p>
+          <div className="p-8 space-y-6">
+            <div className="text-center space-y-2">
+              <Users className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-sm font-semibold text-slate-700">No candidates ready for Final Hiring Review</p>
+              <p className="text-xs text-slate-500">
+                Candidates appear in the decision table once all configured interview rounds are completed and required approvals are Approved.
+              </p>
+            </div>
+
+            {awaitingApprovalCandidates.length > 0 && (
+              <div className="p-4 rounded-2xl border border-indigo-200 bg-indigo-50/40 space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                      Preview Consolidated Feedback (Awaiting Round Approval)
+                    </h3>
+                    <p className="text-[11px] text-slate-600">
+                      Read-only preview of candidates with submitted interview feedback. Final hiring decision controls unlock once round approvals finish in Approval Center.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Preview candidate consolidated feedback"
+                      value={previewCandId}
+                      onChange={(e) => setPreviewCandId(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-indigo-200 bg-white text-xs font-semibold text-slate-800"
+                    >
+                      {awaitingApprovalCandidates.map((c) => (
+                        <option key={c.candidateId} value={c.candidateId}>
+                          {c.candidateName} ({c.jobTitle} · {c.submittedCount} feedback)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewMode('short');
+                        setPreviewOpen(true);
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                    >
+                      Short View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewMode('long');
+                        setPreviewOpen(true);
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-white text-slate-800 border border-slate-300 hover:bg-slate-50"
+                    >
+                      Long View
+                    </button>
+                    {previewOpen && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewOpen(false)}
+                        className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100"
+                      >
+                        Hide
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {previewOpen && previewCandId && (
+                  <ConsolidatedCandidateFeedbackPanel
+                    candidateId={Number(previewCandId)}
+                    currentUser={currentUser}
+                    surface="final-review"
+                    defaultViewMode={previewMode}
+                  />
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <table className="w-full text-left text-xs border-collapse">

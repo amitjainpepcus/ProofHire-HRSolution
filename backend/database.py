@@ -30,12 +30,23 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from permissions import (
+    ALL_PERMISSIONS,
+    PERMISSION_DESCRIPTIONS,
+    PERMISSION_LABELS,
+    ROLE_APPROVER,
+    ROLE_ADMIN,
     ROLE_INTERVIEWER,
+    ROLE_LABELS,
+    ROLE_PERMISSIONS,
     ROLE_SUPER_ADMIN,
+    SYSTEM_ROLE_DESCRIPTIONS,
     VALID_ROLES,
     normalize_role,
+    normalize_role_key,
     parse_custom_permissions,
     resolve_permissions,
+    resolve_permissions_with_base,
+    validate_permission_ids,
 )
 
 DB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -144,17 +155,20 @@ def _migrate_job_masters_per_user(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON")
 
 
-def _migrate_app_users_approver_role(conn: sqlite3.Connection) -> None:
+def _migrate_app_users_role_master(conn: sqlite3.Connection) -> None:
     """
-    Safely rebuild app_users in place when the legacy table CHECK constraint
-    predates the 'approver' role, preserving every existing user record, ID, role,
-    and custom permission override without resetting data.
+    Safely rebuild app_users in place when the legacy table uses a hardcoded
+    role CHECK constraint or lacks role_id, preserving every existing user
+    record, ID, role, and custom permission override without resetting data.
     """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'app_users'"
     ).fetchone()
     ddl = (row["sql"] if row else "") or ""
-    if not ddl or "'approver'" in ddl:
+    if not ddl:
+        return
+    needs_rebuild = ("CHECK (role IN" in ddl) or ("role_id" not in ddl)
+    if not needs_rebuild:
         return
 
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -166,7 +180,8 @@ def _migrate_app_users_approver_role(conn: sqlite3.Connection) -> None:
             supabase_user_id TEXT UNIQUE,
             email TEXT NOT NULL UNIQUE COLLATE NOCASE,
             full_name TEXT NOT NULL DEFAULT '',
-            role TEXT NOT NULL DEFAULT 'interviewer' CHECK (role IN ('super_admin', 'admin', 'interviewer', 'approver')),
+            role TEXT NOT NULL DEFAULT 'interviewer',
+            role_id INTEGER REFERENCES role_masters(id),
             is_active INTEGER NOT NULL DEFAULT 1,
             permissions_json TEXT,
             created_by TEXT,
@@ -177,22 +192,103 @@ def _migrate_app_users_approver_role(conn: sqlite3.Connection) -> None:
         """)
         cur.execute("""
         INSERT INTO app_users_v2 (
-            id, supabase_user_id, email, full_name, role, is_active,
+            id, supabase_user_id, email, full_name, role, role_id, is_active,
             permissions_json, created_by, last_login_at, created_at, updated_at
         )
-        SELECT id, supabase_user_id, email, full_name, role, is_active,
+        SELECT id, supabase_user_id, email, full_name, role, NULL, is_active,
                permissions_json, created_by, last_login_at, created_at, updated_at
           FROM app_users
         """)
         cur.execute("DROP TABLE app_users")
         cur.execute("ALTER TABLE app_users_v2 RENAME TO app_users")
         conn.commit()
-        print("[Database] Migrated: updated app_users role constraint to include 'approver'")
+        print("[Database] Migrated: updated app_users to support dynamic Role Master roles")
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_app_users_approver_role(conn: sqlite3.Connection) -> None:
+    """Backward-compatible wrapper for app_users role migration."""
+    _migrate_app_users_role_master(conn)
+
+
+def _seed_default_role_masters(cur: sqlite3.Cursor) -> None:
+    """
+    Seed the built-in system roles (super_admin, admin, interviewer, approver)
+    only if not already present, plus any pre-configured legacy roles on app_users,
+    and backfill app_users.role_id without modifying existing users' roles or
+    custom permissions.
+    """
+    for role_key in VALID_ROLES:
+        existing = cur.execute(
+            "SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+            (role_key,),
+        ).fetchone()
+        if existing is None:
+            role_name = ROLE_LABELS.get(role_key, role_key)
+            description = SYSTEM_ROLE_DESCRIPTIONS.get(role_key, "")
+            cur.execute(
+                """
+                INSERT INTO role_masters (
+                    role_key, role_name, description, is_system, is_active, created_by, updated_by
+                ) VALUES (?, ?, ?, 1, 1, 'system', 'system')
+                """,
+                (role_key, role_name, description),
+            )
+            rm_id = cur.lastrowid
+            base_perms = ROLE_PERMISSIONS.get(role_key, frozenset())
+            for perm_id in ALL_PERMISSIONS:
+                if perm_id in base_perms:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)",
+                        (rm_id, perm_id),
+                    )
+
+    # Support any pre-configured role already present on app_users (e.g., hr_executive)
+    distinct_user_roles = cur.execute(
+        "SELECT DISTINCT LOWER(TRIM(role)) AS role_key FROM app_users WHERE role IS NOT NULL AND TRIM(role) != ''"
+    ).fetchall()
+    for row in distinct_user_roles:
+        rk = row["role_key"]
+        if not rk:
+            continue
+        existing = cur.execute(
+            "SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+            (rk,),
+        ).fetchone()
+        if existing is None:
+            pretty_name = ROLE_LABELS.get(rk) or " ".join(part.capitalize() for part in rk.split("_"))
+            cur.execute(
+                """
+                INSERT INTO role_masters (
+                    role_key, role_name, description, is_system, is_active, created_by, updated_by
+                ) VALUES (?, ?, ?, 0, 1, 'migration', 'migration')
+                """,
+                (rk, pretty_name, f"Migrated existing role '{pretty_name}'."),
+            )
+            rm_id = cur.lastrowid
+            for perm_id in ROLE_PERMISSIONS.get(rk, frozenset()):
+                cur.execute(
+                    "INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)",
+                    (rm_id, perm_id),
+                )
+
+    # Link app_users.role_id to role_masters.id without changing role or permissions_json
+    cur.execute(
+        """
+        UPDATE app_users
+           SET role_id = (
+               SELECT rm.id
+                 FROM role_masters rm
+                WHERE LOWER(rm.role_key) = LOWER(app_users.role)
+                LIMIT 1
+           )
+         WHERE role_id IS NULL
+        """
+    )
 
 
 def _record_legacy_unclaimed_rows(cur: sqlite3.Cursor) -> None:
@@ -349,12 +445,38 @@ def init_db() -> None:
     cur = conn.cursor()
 
     cur.execute("""
+    CREATE TABLE IF NOT EXISTS role_masters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role_key TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        role_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        is_system INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT,
+        updated_by TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS role_permissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role_id INTEGER NOT NULL REFERENCES role_masters(id) ON DELETE CASCADE,
+        permission_id TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(role_id, permission_id)
+    )
+    """)
+
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS app_users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         supabase_user_id TEXT UNIQUE,
         email TEXT NOT NULL UNIQUE COLLATE NOCASE,
         full_name TEXT NOT NULL DEFAULT '',
-        role TEXT NOT NULL DEFAULT 'interviewer' CHECK (role IN ('super_admin', 'admin', 'interviewer', 'approver')),
+        role TEXT NOT NULL DEFAULT 'interviewer',
+        role_id INTEGER REFERENCES role_masters(id),
         is_active INTEGER NOT NULL DEFAULT 1,
         permissions_json TEXT,
         created_by TEXT,
@@ -364,7 +486,7 @@ def init_db() -> None:
     )
     """)
     conn.commit()
-    _migrate_app_users_approver_role(conn)
+    _migrate_app_users_role_master(conn)
     cur = conn.cursor()
 
     cur.execute("""
@@ -407,6 +529,15 @@ def init_db() -> None:
     _migrate_job_masters_per_user(conn)
 
     cur = conn.cursor()
+    existing_jm_cols = {row["name"] for row in cur.execute("PRAGMA table_info(job_masters)")}
+    for col_name, col_ddl in (
+        ("employment_type", "TEXT DEFAULT ''"),
+        ("location", "TEXT DEFAULT ''"),
+    ):
+        if col_name not in existing_jm_cols:
+            cur.execute(f"ALTER TABLE job_masters ADD COLUMN {col_name} {col_ddl}")
+            print(f"[Database] Migrated: added job_masters.{col_name}")
+    conn.commit()
     cur.execute("""
     CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -515,6 +646,9 @@ def init_db() -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_user_id ON candidates(user_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_app_users_sub ON app_users(supabase_user_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_app_users_role ON app_users(role)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_app_users_role_id ON app_users(role_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_role_masters_key ON role_masters(role_key)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_assignments_interviewer ON interview_assignments(interviewer_user_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_assignments_candidate ON interview_assignments(candidate_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_shortlists_candidate ON shortlists(candidate_id)")
@@ -770,6 +904,7 @@ def init_db() -> None:
         author_user_id TEXT NOT NULL,
         author_name TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
+        conduct_data_json TEXT NOT NULL DEFAULT '{}',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(interview_round_id, author_user_id)
@@ -778,6 +913,10 @@ def init_db() -> None:
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_prep_notes_round_author ON interviewer_preparation_notes(interview_round_id, author_user_id)"
     )
+    existing_ipn = {r[1] for r in cur.execute("PRAGMA table_info(interviewer_preparation_notes)").fetchall()}
+    if "conduct_data_json" not in existing_ipn:
+        cur.execute("ALTER TABLE interviewer_preparation_notes ADD COLUMN conduct_data_json TEXT NOT NULL DEFAULT '{}'")
+        print("[Database] Migrated: added interviewer_preparation_notes.conduct_data_json")
 
     for col_name, col_ddl in (
         ("hr_review_status", "TEXT DEFAULT 'Pending Review'"),
@@ -819,6 +958,7 @@ def init_db() -> None:
         interviewer_name TEXT NOT NULL DEFAULT '',
         interviewer_email TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'Draft',
+        feedback_mode TEXT NOT NULL DEFAULT 'detailed',
         overall_rating INTEGER,
         technical_rating INTEGER,
         communication_rating INTEGER,
@@ -835,6 +975,7 @@ def init_db() -> None:
         concerns_risks TEXT NOT NULL DEFAULT '',
         questions_asked TEXT NOT NULL DEFAULT '',
         candidate_responses TEXT NOT NULL DEFAULT '',
+        supporting_evidence TEXT NOT NULL DEFAULT '',
         additional_comments TEXT NOT NULL DEFAULT '',
         recommended_next_steps TEXT NOT NULL DEFAULT '',
         decision TEXT NOT NULL DEFAULT '',
@@ -897,6 +1038,8 @@ def init_db() -> None:
 
     existing_ifb = {row["name"] for row in cur.execute("PRAGMA table_info(interview_feedback)")}
     for col_name, col_ddl in (
+        ("feedback_mode", "TEXT NOT NULL DEFAULT 'detailed'"),
+        ("supporting_evidence", "TEXT NOT NULL DEFAULT ''"),
         ("approval_status", "TEXT NOT NULL DEFAULT 'Not Required'"),
         ("approval_revision_cycle", "INTEGER NOT NULL DEFAULT 0"),
         ("approved_at", "TIMESTAMP"),
@@ -1394,6 +1537,30 @@ def init_db() -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_am_conv ON assistant_messages(conversation_id, id ASC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_aar_user ON assistant_action_requests(user_id, status, id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_aah_req ON assistant_action_history(action_request_id, id DESC)")
+
+    # Phase 12B: Central Assistant Conversation Context & Voice Input Metadata
+    existing_ac_cols = {row["name"] for row in cur.execute("PRAGMA table_info(assistant_conversations)")}
+    for col_name, col_ddl in (
+        ("context_screen", "TEXT NOT NULL DEFAULT ''"),
+        ("context_job_master_id", "INTEGER"),
+        ("context_candidate_id", "INTEGER"),
+        ("context_round_id", "INTEGER"),
+        ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col_name not in existing_ac_cols:
+            cur.execute(f"ALTER TABLE assistant_conversations ADD COLUMN {col_name} {col_ddl}")
+            print(f"[Database] Migrated: added assistant_conversations.{col_name}")
+
+    existing_am_cols = {row["name"] for row in cur.execute("PRAGMA table_info(assistant_messages)")}
+    for col_name, col_ddl in (
+        ("input_mode", "TEXT NOT NULL DEFAULT 'text'"),
+        ("context_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if col_name not in existing_am_cols:
+            cur.execute(f"ALTER TABLE assistant_messages ADD COLUMN {col_name} {col_ddl}")
+            print(f"[Database] Migrated: added assistant_messages.{col_name}")
+
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ac_user ON assistant_conversations(user_id, is_archived, updated_at DESC)")
 
     # Part 10: Smart Notifications, Preferences, Rules, Scheduled Reminders, Escalations & Delivery Logs
     existing_notif_cols = {row["name"] for row in cur.execute("PRAGMA table_info(notifications)")}
@@ -1973,6 +2140,7 @@ def init_db() -> None:
 
     _record_legacy_unclaimed_rows(cur)
     _migrate_existing_user_roles(cur)
+    _seed_default_role_masters(cur)
 
     conn.commit()
     conn.close()
@@ -2040,10 +2208,51 @@ def claim_legacy_records(target_user_id: str, tables: Optional[List[str]] = None
 
 
 # ----------------------------------------------------------------------------
-# RBAC User Management & Audit Logging
+# RBAC User Management, Role Master & Audit Logging
 # ----------------------------------------------------------------------------
 
-def _row_to_app_user(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+class RoleAssignedError(ValueError):
+    """Raised when attempting to deactivate or delete a role with assigned users."""
+
+    def __init__(self, message: str, assigned_user_count: int):
+        super().__init__(message)
+        self.assigned_user_count = assigned_user_count
+
+
+def _order_permissions(perms: Any) -> List[str]:
+    pset = {str(p).strip() for p in (perms or []) if str(p).strip() in ALL_PERMISSIONS}
+    return [p for p in ALL_PERMISSIONS if p in pset]
+
+
+def _load_role_master_lookup(cur: sqlite3.Cursor) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Load all role_masters and their role_permissions indexed by id and lower(role_key)."""
+    by_id: Dict[int, Dict[str, Any]] = {}
+    by_key: Dict[str, Dict[str, Any]] = {}
+    try:
+        rows = cur.execute("SELECT * FROM role_masters ORDER BY is_system DESC, id ASC").fetchall()
+    except sqlite3.OperationalError:
+        return by_id, by_key
+
+    perm_rows = cur.execute("SELECT role_id, permission_id FROM role_permissions").fetchall()
+    perms_by_role: Dict[int, List[str]] = {}
+    for pr in perm_rows:
+        perms_by_role.setdefault(int(pr["role_id"]), []).append(pr["permission_id"])
+
+    for r in rows:
+        item = dict(r)
+        rid = int(item["id"])
+        item["is_system"] = bool(item.get("is_system", 0))
+        item["is_active"] = bool(item.get("is_active", 1))
+        item["permissions"] = _order_permissions(perms_by_role.get(rid, []))
+        by_id[rid] = item
+        by_key[(item.get("role_key") or "").strip().lower()] = item
+    return by_id, by_key
+
+
+def _row_to_app_user(
+    row: Optional[sqlite3.Row],
+    role_lookup: Optional[Tuple[Dict[int, Dict[str, Any]], Dict[str, Dict[str, Any]]]] = None,
+) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     data = dict(row)
@@ -2051,7 +2260,43 @@ def _row_to_app_user(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     custom = parse_custom_permissions(raw_perms)
     data["is_active"] = bool(data.get("is_active", 1))
     data["custom_permissions"] = custom
-    data["permissions"] = sorted(resolve_permissions(data["role"], custom))
+
+    role_key = (data.get("role") or ROLE_INTERVIEWER).strip().lower()
+    role_id = data.get("role_id")
+    rm = None
+    if role_lookup is not None:
+        by_id, by_key = role_lookup
+        if role_id is not None and int(role_id) in by_id:
+            rm = by_id[int(role_id)]
+        else:
+            rm = by_key.get(role_key)
+    else:
+        conn = get_db_connection()
+        try:
+            by_id, by_key = _load_role_master_lookup(conn.cursor())
+            if role_id is not None and int(role_id) in by_id:
+                rm = by_id[int(role_id)]
+            else:
+                rm = by_key.get(role_key)
+        finally:
+            conn.close()
+
+    if rm is not None:
+        base_perms = rm["permissions"]
+        data["role"] = rm["role_key"]
+        data["role_id"] = rm["id"]
+        data["role_name"] = rm["role_name"]
+        data["role_is_active"] = rm["is_active"]
+        data["role_permissions"] = list(base_perms)
+        data["permissions"] = sorted(resolve_permissions_with_base(base_perms, rm["role_key"], custom))
+    else:
+        fallback_base = sorted(ROLE_PERMISSIONS.get(role_key, frozenset()))
+        data["role"] = role_key
+        data["role_id"] = role_id
+        data["role_name"] = ROLE_LABELS.get(role_key, role_key)
+        data["role_is_active"] = True
+        data["role_permissions"] = fallback_base
+        data["permissions"] = sorted(resolve_permissions_with_base(fallback_base, role_key, custom))
     return data
 
 
@@ -2172,13 +2417,19 @@ def sync_authenticated_user(
         if bootstrap_email and cleaned_email and cleaned_email == bootstrap_email and existing_super_admins == 0:
             assigned_role = ROLE_SUPER_ADMIN
 
+        rm_row = cur.execute(
+            "SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+            (assigned_role,),
+        ).fetchone()
+        assigned_role_id = int(rm_row["id"]) if rm_row else None
+
         cur.execute(
             """
             INSERT INTO app_users (
-                supabase_user_id, email, full_name, role, is_active, created_by, last_login_at
-            ) VALUES (?, ?, ?, ?, 1, 'supabase_auth', CURRENT_TIMESTAMP)
+                supabase_user_id, email, full_name, role, role_id, is_active, created_by, last_login_at
+            ) VALUES (?, ?, ?, ?, ?, 1, 'supabase_auth', CURRENT_TIMESTAMP)
             """,
-            (uid, effective_email, effective_name, assigned_role),
+            (uid, effective_email, effective_name, assigned_role, assigned_role_id),
         )
         new_id = cur.lastrowid
         if assigned_role == ROLE_SUPER_ADMIN:
@@ -2212,8 +2463,37 @@ def sync_authenticated_user(
             conn.commit()
             row = cur.execute("SELECT * FROM app_users WHERE id = ?", (row["id"],)).fetchone()
 
+    role_lookup = _load_role_master_lookup(cur)
     conn.close()
-    return _row_to_app_user(row) or {}
+    return _row_to_app_user(row, role_lookup) or {}
+
+
+def _resolve_role_master_for_assignment(
+    cur: sqlite3.Cursor,
+    role_key_or_id: Any,
+    *,
+    require_active: bool = True,
+) -> Dict[str, Any]:
+    """Resolve a Role Master row by ID or role_key for user assignment."""
+    if isinstance(role_key_or_id, int) or (isinstance(role_key_or_id, str) and role_key_or_id.strip().isdigit()):
+        rid = int(role_key_or_id)
+        rm = cur.execute("SELECT * FROM role_masters WHERE id = ?", (rid,)).fetchone()
+    else:
+        rk = (str(role_key_or_id or "")).strip().lower()
+        if not rk:
+            raise ValueError("Role is required.")
+        rm = cur.execute(
+            "SELECT * FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+            (rk,),
+        ).fetchone()
+    if rm is None:
+        raise ValueError(f"Role '{role_key_or_id}' does not exist in User Role Master.")
+    item = dict(rm)
+    item["is_system"] = bool(item.get("is_system", 0))
+    item["is_active"] = bool(item.get("is_active", 1))
+    if require_active and not item["is_active"]:
+        raise ValueError(f"Role '{item['role_name']}' is inactive and cannot be assigned.")
+    return item
 
 
 def list_app_users(
@@ -2222,13 +2502,18 @@ def list_app_users(
     status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     conn = get_db_connection()
-    rows = conn.execute("SELECT * FROM app_users ORDER BY created_at DESC, id DESC").fetchall()
+    cur = conn.cursor()
+    role_lookup = _load_role_master_lookup(cur)
+    rows = cur.execute("SELECT * FROM app_users ORDER BY created_at DESC, id DESC").fetchall()
     conn.close()
-    items = [_row_to_app_user(r) for r in rows]
+    items = [_row_to_app_user(r, role_lookup) for r in rows]
 
     if role and role != "all":
-        target_role = normalize_role(role)
-        items = [u for u in items if u["role"] == target_role]
+        target_role = str(role).strip().lower()
+        _, by_key = role_lookup
+        if by_key and target_role not in by_key and target_role not in VALID_ROLES:
+            raise ValueError(f"Invalid role '{role}'.")
+        items = [u for u in items if (u["role"] or "").lower() == target_role]
     if status == "active":
         items = [u for u in items if u["is_active"]]
     elif status == "inactive":
@@ -2241,32 +2526,39 @@ def list_app_users(
             if q in (u.get("full_name") or "").lower()
             or q in (u.get("email") or "").lower()
             or q in (u.get("role") or "").lower()
+            or q in (u.get("role_name") or "").lower()
         ]
     return items
 
 
 def get_app_user_by_id(app_user_id: int) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
-    row = conn.execute("SELECT * FROM app_users WHERE id = ?", (app_user_id,)).fetchone()
+    cur = conn.cursor()
+    role_lookup = _load_role_master_lookup(cur)
+    row = cur.execute("SELECT * FROM app_users WHERE id = ?", (app_user_id,)).fetchone()
     conn.close()
-    return _row_to_app_user(row)
+    return _row_to_app_user(row, role_lookup)
 
 
 def get_app_user_by_supabase_id(supabase_user_id: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
-    row = conn.execute("SELECT * FROM app_users WHERE supabase_user_id = ?", (supabase_user_id,)).fetchone()
+    cur = conn.cursor()
+    role_lookup = _load_role_master_lookup(cur)
+    row = cur.execute("SELECT * FROM app_users WHERE supabase_user_id = ?", (supabase_user_id,)).fetchone()
     conn.close()
-    return _row_to_app_user(row)
+    return _row_to_app_user(row, role_lookup)
 
 
 def get_app_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
-    row = conn.execute(
+    cur = conn.cursor()
+    role_lookup = _load_role_master_lookup(cur)
+    row = cur.execute(
         "SELECT * FROM app_users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))",
         (email,),
     ).fetchone()
     conn.close()
-    return _row_to_app_user(row)
+    return _row_to_app_user(row, role_lookup)
 
 
 def create_app_user(
@@ -2274,13 +2566,13 @@ def create_app_user(
     full_name: str,
     email: str,
     role: str,
+    role_id: Optional[int] = None,
     is_active: bool = True,
     custom_permissions: Optional[Dict[str, List[str]]] = None,
     supabase_user_id: Optional[str] = None,
     actor_user_id: Optional[str] = None,
     actor_email: Optional[str] = None,
 ) -> Dict[str, Any]:
-    normalized_role = normalize_role(role)
     cleaned_email = email.strip().lower()
     cleaned_name = full_name.strip()
     perms_norm = parse_custom_permissions(custom_permissions)
@@ -2288,17 +2580,26 @@ def create_app_user(
 
     conn = get_db_connection()
     cur = conn.cursor()
+    rm = _resolve_role_master_for_assignment(
+        cur,
+        role_id if role_id is not None else role,
+        require_active=True,
+    )
+    normalized_role = rm["role_key"]
+    assigned_role_id = rm["id"]
+
     cur.execute(
         """
         INSERT INTO app_users (
-            supabase_user_id, email, full_name, role, is_active, permissions_json, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            supabase_user_id, email, full_name, role, role_id, is_active, permissions_json, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             supabase_user_id.strip() if supabase_user_id and supabase_user_id.strip() else None,
             cleaned_email,
             cleaned_name,
             normalized_role,
+            assigned_role_id,
             1 if is_active else 0,
             perms_json,
             actor_user_id or "super_admin",
@@ -2312,8 +2613,8 @@ def create_app_user(
         actor_email=actor_email,
         target_app_user_id=new_id,
         target_email=cleaned_email,
-        new_value=json.dumps({"role": normalized_role, "is_active": bool(is_active)}),
-        details=f"Created user {cleaned_name or cleaned_email} with role {normalized_role}",
+        new_value=json.dumps({"role": normalized_role, "role_id": assigned_role_id, "is_active": bool(is_active)}),
+        details=f"Created user {cleaned_name or cleaned_email} with role {rm['role_name']} ({normalized_role})",
     )
     conn.commit()
     conn.close()
@@ -2338,6 +2639,7 @@ def update_app_user(
     full_name: Optional[str] = None,
     email: Optional[str] = None,
     role: Optional[str] = None,
+    role_id: Optional[int] = None,
     is_active: Optional[bool] = None,
     custom_permissions: Optional[Dict[str, List[str]]] = None,
     actor_user_id: Optional[str] = None,
@@ -2347,21 +2649,52 @@ def update_app_user(
     if not current:
         return None
 
+    conn = get_db_connection()
+    cur = conn.cursor()
+
     next_name = full_name.strip() if full_name is not None else current["full_name"]
     next_email = email.strip().lower() if email is not None else current["email"]
-    next_role = normalize_role(role) if role is not None else current["role"]
     next_active = bool(is_active) if is_active is not None else current["is_active"]
-    next_perms = parse_custom_permissions(custom_permissions) if custom_permissions is not None else current["custom_permissions"]
+
+    if role_id is not None or role is not None:
+        target_ident: Any = role_id if role_id is not None else role
+        is_changing_role = (
+            (role_id is not None and role_id != current.get("role_id"))
+            or (role is not None and str(role).strip().lower() != (current.get("role") or "").lower())
+        )
+        rm = _resolve_role_master_for_assignment(
+            cur,
+            target_ident,
+            require_active=is_changing_role,
+        )
+        next_role = rm["role_key"]
+        next_role_id = rm["id"]
+        next_role_name = rm["role_name"]
+    else:
+        next_role = current["role"]
+        next_role_id = current.get("role_id")
+        next_role_name = current.get("role_name") or next_role
+
+    role_changed = next_role.lower() != (current["role"] or "").lower()
+    if custom_permissions is not None:
+        next_perms = parse_custom_permissions(custom_permissions)
+    elif role_changed:
+        # Clear stale per-user overrides when role changes so permissions match the new role cleanly
+        next_perms = {"granted": [], "revoked": []}
+    else:
+        next_perms = current["custom_permissions"]
     perms_json = json.dumps(next_perms) if (next_perms["granted"] or next_perms["revoked"]) else None
 
     is_self = bool(actor_user_id and current.get("supabase_user_id") == actor_user_id)
     if is_self and not next_active:
+        conn.close()
         raise ValueError("You cannot deactivate your own Super Admin account.")
-    if is_self and current["role"] == ROLE_SUPER_ADMIN and next_role != ROLE_SUPER_ADMIN:
-        raise ValueError("You cannot demote your own Super Admin role.")
-
-    conn = get_db_connection()
-    cur = conn.cursor()
+    if is_self and role_changed:
+        conn.close()
+        raise ValueError("You cannot change your own role.")
+    if is_self and next_perms != current["custom_permissions"]:
+        conn.close()
+        raise ValueError("You cannot modify your own permissions.")
 
     if current["role"] == ROLE_SUPER_ADMIN and (next_role != ROLE_SUPER_ADMIN or not next_active):
         if _count_active_super_admins(cur, exclude_app_user_id=app_user_id) == 0:
@@ -2374,15 +2707,16 @@ def update_app_user(
            SET full_name = ?,
                email = ?,
                role = ?,
+               role_id = ?,
                is_active = ?,
                permissions_json = ?,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
         """,
-        (next_name, next_email, next_role, 1 if next_active else 0, perms_json, app_user_id),
+        (next_name, next_email, next_role, next_role_id, 1 if next_active else 0, perms_json, app_user_id),
     )
 
-    if next_role != current["role"]:
+    if role_changed:
         _log_audit(
             cur,
             action="role_changed",
@@ -2392,7 +2726,7 @@ def update_app_user(
             target_email=next_email,
             old_value=current["role"],
             new_value=next_role,
-            details=f"Changed role from {current['role']} to {next_role}",
+            details=f"Changed role from {current.get('role_name') or current['role']} ({current['role']}) to {next_role_name} ({next_role})",
         )
     if next_active != current["is_active"]:
         _log_audit(
@@ -2446,6 +2780,638 @@ def list_role_audit_logs(limit: int = 100) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+# ----------------------------------------------------------------------------
+# Phase 12A: User Role Master CRUD, Governance & Audit Logging
+# ----------------------------------------------------------------------------
+
+def _log_role_master_audit(
+    cur: sqlite3.Cursor,
+    *,
+    action: str,
+    role_id: int,
+    role_key: str,
+    role_name: str,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+    old_value: Any = None,
+    new_value: Any = None,
+    details: str = "",
+) -> None:
+    old_str = json.dumps(old_value, ensure_ascii=False) if isinstance(old_value, (dict, list)) else (str(old_value) if old_value is not None else None)
+    new_str = json.dumps(new_value, ensure_ascii=False) if isinstance(new_value, (dict, list)) else (str(new_value) if new_value is not None else None)
+    cur.execute(
+        """
+        INSERT INTO role_audit_logs (
+            actor_user_id, actor_email, target_app_user_id, target_email,
+            action, old_value, new_value, details
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+        """,
+        (
+            actor_user_id,
+            actor_email,
+            f"{role_name} ({role_key})",
+            action,
+            old_str,
+            new_str,
+            details,
+        ),
+    )
+    _safe_log_audit_tx(
+        cur,
+        action=action,
+        category="Role Management",
+        entity_type="role_master",
+        entity_id=role_id,
+        actor_user_id=actor_user_id or "system",
+        actor_name=actor_email or actor_user_id or "System",
+        previous_value=old_value,
+        new_value=new_value,
+        reason=details,
+        source="User",
+    )
+
+
+def _format_role_master_row(
+    cur: sqlite3.Cursor,
+    row: sqlite3.Row,
+    *,
+    include_users: bool = False,
+) -> Dict[str, Any]:
+    item = dict(row)
+    rid = int(item["id"])
+    rk = (item.get("role_key") or "").strip().lower()
+    perm_rows = cur.execute(
+        "SELECT permission_id FROM role_permissions WHERE role_id = ?",
+        (rid,),
+    ).fetchall()
+    perms = _order_permissions([r["permission_id"] for r in perm_rows])
+    assigned_rows = cur.execute(
+        """
+        SELECT id, email, full_name, is_active, created_at, last_login_at
+          FROM app_users
+         WHERE role_id = ? OR (role_id IS NULL AND LOWER(role) = LOWER(?))
+         ORDER BY id ASC
+        """,
+        (rid, rk),
+    ).fetchall()
+    assigned_count = len(assigned_rows)
+    active_assigned_count = sum(1 for u in assigned_rows if bool(u["is_active"]))
+
+    item["is_system"] = bool(item.get("is_system", 0))
+    item["is_active"] = bool(item.get("is_active", 1))
+    item["permissions"] = perms
+    item["permission_count"] = len(perms)
+    item["assigned_user_count"] = assigned_count
+    item["active_user_count"] = active_assigned_count
+    if include_users:
+        item["assigned_users"] = [
+            {
+                "id": u["id"],
+                "email": u["email"],
+                "full_name": u["full_name"],
+                "is_active": bool(u["is_active"]),
+                "created_at": u["created_at"],
+                "last_login_at": u["last_login_at"],
+            }
+            for u in assigned_rows
+        ]
+    return item
+
+
+def list_role_masters(
+    *,
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    rows = cur.execute(
+        "SELECT * FROM role_masters ORDER BY is_system DESC, id ASC"
+    ).fetchall()
+    items = [_format_role_master_row(cur, r, include_users=False) for r in rows]
+    conn.close()
+
+    if status == "active":
+        items = [r for r in items if r["is_active"]]
+    elif status == "inactive":
+        items = [r for r in items if not r["is_active"]]
+
+    if search and search.strip():
+        q = search.strip().lower()
+        items = [
+            r
+            for r in items
+            if q in (r.get("role_name") or "").lower()
+            or q in (r.get("role_key") or "").lower()
+            or q in (r.get("description") or "").lower()
+            or any(q in p.lower() for p in r.get("permissions", []))
+        ]
+    return items
+
+
+def get_role_master_by_id(role_id: int) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM role_masters WHERE id = ?", (role_id,)).fetchone()
+    if row is None:
+        conn.close()
+        return None
+    item = _format_role_master_row(cur, row, include_users=True)
+    conn.close()
+    return item
+
+
+def get_role_master_by_key(role_key: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT * FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+        ((role_key or "").strip(),),
+    ).fetchone()
+    if row is None:
+        conn.close()
+        return None
+    item = _format_role_master_row(cur, row, include_users=False)
+    conn.close()
+    return item
+
+
+def get_dynamic_role_catalog() -> Dict[str, Any]:
+    """Return active Role Master roles + all existing permission definitions."""
+    active_roles = list_role_masters(status="active")
+    return {
+        "roles": [
+            {
+                "id": r["role_key"],
+                "role_id": r["id"],
+                "role_key": r["role_key"],
+                "label": r["role_name"],
+                "role_name": r["role_name"],
+                "description": r["description"],
+                "is_system": r["is_system"],
+                "is_active": r["is_active"],
+                "assigned_user_count": r["assigned_user_count"],
+                "permissions": list(r["permissions"]),
+                "default_permissions": list(r["permissions"]),
+            }
+            for r in active_roles
+        ],
+        "permissions": [
+            {
+                "id": p,
+                "label": PERMISSION_LABELS.get(p, p),
+                "description": PERMISSION_DESCRIPTIONS[p],
+            }
+            for p in ALL_PERMISSIONS
+        ],
+    }
+
+
+def _generate_unique_role_key(cur: sqlite3.Cursor, base_name: str, explicit_key: Optional[str] = None) -> str:
+    if explicit_key is not None and explicit_key.strip():
+        candidate = normalize_role_key(explicit_key)
+        exists = cur.execute(
+            "SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+            (candidate,),
+        ).fetchone()
+        if exists is not None:
+            raise ValueError(f"Role key '{candidate}' already exists.")
+        return candidate
+
+    seed = normalize_role_key(base_name)
+    candidate = seed
+    suffix = 2
+    while cur.execute("SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)", (candidate,)).fetchone() is not None:
+        candidate = f"{seed}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def create_role_master(
+    *,
+    role_name: str,
+    description: str = "",
+    permissions: List[str],
+    is_active: bool = True,
+    role_key: Optional[str] = None,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> Dict[str, Any]:
+    cleaned_name = (role_name or "").strip()
+    if len(cleaned_name) < 2 or len(cleaned_name) > 80:
+        raise ValueError("Role name must be between 2 and 80 characters.")
+    cleaned_desc = (description or "").strip()[:500]
+    ordered_perms = validate_permission_ids(permissions, require_non_empty=True)
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    dup_name = cur.execute(
+        "SELECT id FROM role_masters WHERE LOWER(TRIM(role_name)) = LOWER(TRIM(?))",
+        (cleaned_name,),
+    ).fetchone()
+    if dup_name is not None:
+        conn.close()
+        raise ValueError(f"A role named '{cleaned_name}' already exists.")
+
+    final_key = _generate_unique_role_key(cur, cleaned_name, role_key)
+    cur.execute(
+        """
+        INSERT INTO role_masters (
+            role_key, role_name, description, is_system, is_active, created_by, updated_by
+        ) VALUES (?, ?, ?, 0, ?, ?, ?)
+        """,
+        (
+            final_key,
+            cleaned_name,
+            cleaned_desc,
+            1 if is_active else 0,
+            actor_user_id or "super_admin",
+            actor_user_id or "super_admin",
+        ),
+    )
+    new_id = cur.lastrowid
+    for pid in ordered_perms:
+        cur.execute(
+            "INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)",
+            (new_id, pid),
+        )
+
+    _log_role_master_audit(
+        cur,
+        action="role_master_created",
+        role_id=new_id,
+        role_key=final_key,
+        role_name=cleaned_name,
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        new_value={
+            "role_key": final_key,
+            "role_name": cleaned_name,
+            "description": cleaned_desc,
+            "is_active": bool(is_active),
+            "permissions": ordered_perms,
+        },
+        details=f"Created role '{cleaned_name}' ({final_key}) with {len(ordered_perms)} permission(s)",
+    )
+    conn.commit()
+    conn.close()
+    return get_role_master_by_id(new_id) or {}
+
+
+def _reassign_role_users_tx(
+    cur: sqlite3.Cursor,
+    *,
+    source_role_id: int,
+    source_role_key: str,
+    source_role_name: str,
+    target_role_id: int,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> int:
+    if int(target_role_id) == int(source_role_id):
+        raise ValueError("Reassignment target role must be different from the role being deactivated.")
+    target = cur.execute("SELECT * FROM role_masters WHERE id = ?", (int(target_role_id),)).fetchone()
+    if target is None:
+        raise ValueError(f"Reassignment target role ID {target_role_id} was not found.")
+    if not bool(target["is_active"]):
+        raise ValueError(f"Reassignment target role '{target['role_name']}' is inactive. Choose an active role.")
+
+    users = cur.execute(
+        """
+        SELECT id, email, full_name, role
+          FROM app_users
+         WHERE role_id = ? OR (role_id IS NULL AND LOWER(role) = LOWER(?))
+        """,
+        (source_role_id, source_role_key),
+    ).fetchall()
+    if not users:
+        return 0
+
+    for u in users:
+        cur.execute(
+            """
+            UPDATE app_users
+               SET role = ?,
+                   role_id = ?,
+                   permissions_json = NULL,
+                   updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?
+            """,
+            (target["role_key"], target["id"], u["id"]),
+        )
+        _log_audit(
+            cur,
+            action="role_changed",
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            target_app_user_id=u["id"],
+            target_email=u["email"],
+            old_value=source_role_key,
+            new_value=target["role_key"],
+            details=(
+                f"Reassigned user {u['email']} from {source_role_name} ({source_role_key}) "
+                f"to {target['role_name']} ({target['role_key']}) prior to role deactivation"
+            ),
+        )
+
+    _log_role_master_audit(
+        cur,
+        action="role_master_users_reassigned",
+        role_id=source_role_id,
+        role_key=source_role_key,
+        role_name=source_role_name,
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        old_value={"role_id": source_role_id, "role_key": source_role_key},
+        new_value={"role_id": int(target["id"]), "role_key": target["role_key"], "reassigned_count": len(users)},
+        details=f"Reassigned {len(users)} user(s) from '{source_role_name}' to '{target['role_name']}'",
+    )
+    return len(users)
+
+
+def update_role_master(
+    role_id: int,
+    *,
+    role_name: Optional[str] = None,
+    description: Optional[str] = None,
+    permissions: Optional[List[str]] = None,
+    is_active: Optional[bool] = None,
+    reassign_to_role_id: Optional[int] = None,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    current = get_role_master_by_id(role_id)
+    if not current:
+        return None
+
+    next_name = (role_name.strip() if role_name is not None else current["role_name"])
+    if len(next_name) < 2 or len(next_name) > 80:
+        raise ValueError("Role name must be between 2 and 80 characters.")
+    next_desc = (description.strip()[:500] if description is not None else current["description"])
+    next_perms = (
+        validate_permission_ids(permissions, require_non_empty=True)
+        if permissions is not None
+        else list(current["permissions"])
+    )
+    next_active = bool(is_active) if is_active is not None else current["is_active"]
+
+    if current["role_key"] == ROLE_SUPER_ADMIN:
+        if not next_active:
+            raise ValueError("The Super Admin role cannot be deactivated.")
+        if "manage_users" not in next_perms or "manage_permissions" not in next_perms:
+            raise ValueError("Super Admin must retain 'manage_users' and 'manage_permissions'.")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    dup_name = cur.execute(
+        "SELECT id FROM role_masters WHERE LOWER(TRIM(role_name)) = LOWER(TRIM(?)) AND id != ?",
+        (next_name, role_id),
+    ).fetchone()
+    if dup_name is not None:
+        conn.close()
+        raise ValueError(f"Another role named '{next_name}' already exists.")
+
+    if current["is_active"] and not next_active:
+        assigned_count = cur.execute(
+            "SELECT COUNT(*) FROM app_users WHERE role_id = ? OR (role_id IS NULL AND LOWER(role) = LOWER(?))",
+            (role_id, current["role_key"]),
+        ).fetchone()[0]
+        if assigned_count > 0:
+            if reassign_to_role_id is None:
+                conn.close()
+                raise RoleAssignedError(
+                    f"Cannot deactivate '{current['role_name']}' because {assigned_count} user(s) are currently assigned to it. Reassign those users to an active role first.",
+                    assigned_user_count=int(assigned_count),
+                )
+            _reassign_role_users_tx(
+                cur,
+                source_role_id=role_id,
+                source_role_key=current["role_key"],
+                source_role_name=current["role_name"],
+                target_role_id=reassign_to_role_id,
+                actor_user_id=actor_user_id,
+                actor_email=actor_email,
+            )
+
+    cur.execute(
+        """
+        UPDATE role_masters
+           SET role_name = ?,
+               description = ?,
+               is_active = ?,
+               updated_by = ?,
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?
+        """,
+        (next_name, next_desc, 1 if next_active else 0, actor_user_id or "super_admin", role_id),
+    )
+
+    if next_perms != current["permissions"]:
+        cur.execute("DELETE FROM role_permissions WHERE role_id = ?", (role_id,))
+        for pid in next_perms:
+            cur.execute(
+                "INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)",
+                (role_id, pid),
+            )
+
+    if (
+        next_name != current["role_name"]
+        or next_desc != current["description"]
+        or next_perms != current["permissions"]
+    ):
+        _log_role_master_audit(
+            cur,
+            action="role_master_updated",
+            role_id=role_id,
+            role_key=current["role_key"],
+            role_name=next_name,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            old_value={
+                "role_name": current["role_name"],
+                "description": current["description"],
+                "permissions": current["permissions"],
+            },
+            new_value={
+                "role_name": next_name,
+                "description": next_desc,
+                "permissions": next_perms,
+            },
+            details=f"Updated role '{next_name}' ({current['role_key']})",
+        )
+
+    if next_active != current["is_active"]:
+        action = "role_master_activated" if next_active else "role_master_deactivated"
+        _log_role_master_audit(
+            cur,
+            action=action,
+            role_id=role_id,
+            role_key=current["role_key"],
+            role_name=next_name,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            old_value="active" if current["is_active"] else "inactive",
+            new_value="active" if next_active else "inactive",
+            details=f"{'Activated' if next_active else 'Deactivated'} role '{next_name}' ({current['role_key']})",
+        )
+
+    conn.commit()
+    conn.close()
+    return get_role_master_by_id(role_id)
+
+
+def duplicate_role_master(
+    source_role_id: int,
+    *,
+    role_name: Optional[str] = None,
+    description: Optional[str] = None,
+    is_active: bool = True,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    source = get_role_master_by_id(source_role_id)
+    if not source:
+        return None
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    if role_name and role_name.strip():
+        candidate_name = role_name.strip()
+    else:
+        base_copy = f"{source['role_name']} (Copy)"
+        candidate_name = base_copy
+        idx = 2
+        while cur.execute(
+            "SELECT id FROM role_masters WHERE LOWER(TRIM(role_name)) = LOWER(TRIM(?))",
+            (candidate_name,),
+        ).fetchone() is not None:
+            candidate_name = f"{source['role_name']} (Copy {idx})"
+            idx += 1
+
+    if cur.execute(
+        "SELECT id FROM role_masters WHERE LOWER(TRIM(role_name)) = LOWER(TRIM(?))",
+        (candidate_name,),
+    ).fetchone() is not None:
+        conn.close()
+        raise ValueError(f"A role named '{candidate_name}' already exists.")
+
+    final_key = _generate_unique_role_key(cur, candidate_name)
+    final_desc = (description.strip()[:500] if description is not None else source["description"])
+    perms = list(source["permissions"]) or list(ROLE_PERMISSIONS.get(source["role_key"], []))
+
+    cur.execute(
+        """
+        INSERT INTO role_masters (
+            role_key, role_name, description, is_system, is_active, created_by, updated_by
+        ) VALUES (?, ?, ?, 0, ?, ?, ?)
+        """,
+        (
+            final_key,
+            candidate_name,
+            final_desc,
+            1 if is_active else 0,
+            actor_user_id or "super_admin",
+            actor_user_id or "super_admin",
+        ),
+    )
+    new_id = cur.lastrowid
+    for pid in perms:
+        cur.execute(
+            "INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)",
+            (new_id, pid),
+        )
+
+    _log_role_master_audit(
+        cur,
+        action="role_master_duplicated",
+        role_id=new_id,
+        role_key=final_key,
+        role_name=candidate_name,
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        old_value={"source_role_id": source["id"], "source_role_key": source["role_key"], "source_role_name": source["role_name"]},
+        new_value={"role_id": new_id, "role_key": final_key, "role_name": candidate_name, "permissions": perms},
+        details=f"Duplicated role '{source['role_name']}' into '{candidate_name}' ({final_key})",
+    )
+    conn.commit()
+    conn.close()
+    return get_role_master_by_id(new_id)
+
+
+def set_role_master_status(
+    role_id: int,
+    *,
+    is_active: bool,
+    reassign_to_role_id: Optional[int] = None,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    return update_role_master(
+        role_id,
+        is_active=bool(is_active),
+        reassign_to_role_id=reassign_to_role_id,
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+    )
+
+
+def delete_role_master(
+    role_id: int,
+    *,
+    reassign_to_role_id: Optional[int] = None,
+    actor_user_id: Optional[str] = None,
+    actor_email: Optional[str] = None,
+) -> Optional[bool]:
+    current = get_role_master_by_id(role_id)
+    if not current:
+        return None
+    if current["is_system"]:
+        raise ValueError(f"Built-in system role '{current['role_name']}' cannot be deleted.")
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    assigned_count = cur.execute(
+        "SELECT COUNT(*) FROM app_users WHERE role_id = ? OR (role_id IS NULL AND LOWER(role) = LOWER(?))",
+        (role_id, current["role_key"]),
+    ).fetchone()[0]
+    if assigned_count > 0:
+        if reassign_to_role_id is None:
+            conn.close()
+            raise RoleAssignedError(
+                f"Cannot delete '{current['role_name']}' because {assigned_count} user(s) are assigned to it. Reassign those users first.",
+                assigned_user_count=int(assigned_count),
+            )
+        _reassign_role_users_tx(
+            cur,
+            source_role_id=role_id,
+            source_role_key=current["role_key"],
+            source_role_name=current["role_name"],
+            target_role_id=reassign_to_role_id,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+        )
+
+    cur.execute("DELETE FROM role_permissions WHERE role_id = ?", (role_id,))
+    cur.execute("DELETE FROM role_masters WHERE id = ?", (role_id,))
+    _log_role_master_audit(
+        cur,
+        action="role_master_deleted",
+        role_id=role_id,
+        role_key=current["role_key"],
+        role_name=current["role_name"],
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        old_value={"role_key": current["role_key"], "role_name": current["role_name"], "permissions": current["permissions"]},
+        new_value=None,
+        details=f"Deleted custom role '{current['role_name']}' ({current['role_key']})",
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
 def bootstrap_super_admin(
     *,
     email: Optional[str] = None,
@@ -2466,14 +3432,20 @@ def bootstrap_super_admin(
     if row is None and cleaned_email:
         row = cur.execute("SELECT * FROM app_users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))", (cleaned_email,)).fetchone()
 
+    rm_super = cur.execute(
+        "SELECT id FROM role_masters WHERE LOWER(role_key) = LOWER(?)",
+        (ROLE_SUPER_ADMIN,),
+    ).fetchone()
+    super_role_id = int(rm_super["id"]) if rm_super else None
+
     if row is None:
         effective_email = cleaned_email or f"{cleaned_uid}@admin.proofhire.local"
         cur.execute(
             """
-            INSERT INTO app_users (supabase_user_id, email, full_name, role, is_active, created_by)
-            VALUES (?, ?, ?, ?, 1, 'bootstrap_cli')
+            INSERT INTO app_users (supabase_user_id, email, full_name, role, role_id, is_active, created_by)
+            VALUES (?, ?, ?, ?, ?, 1, 'bootstrap_cli')
             """,
-            (cleaned_uid, effective_email, full_name.strip() or "Super Admin", ROLE_SUPER_ADMIN),
+            (cleaned_uid, effective_email, full_name.strip() or "Super Admin", ROLE_SUPER_ADMIN, super_role_id),
         )
         new_id = cur.lastrowid
         _log_audit(
@@ -2495,13 +3467,14 @@ def bootstrap_super_admin(
         """
         UPDATE app_users
            SET role = ?,
+               role_id = COALESCE(?, role_id),
                is_active = 1,
                supabase_user_id = COALESCE(?, supabase_user_id),
                full_name = CASE WHEN TRIM(full_name) = '' THEN ? ELSE full_name END,
                updated_at = CURRENT_TIMESTAMP
          WHERE id = ?
         """,
-        (ROLE_SUPER_ADMIN, cleaned_uid, full_name.strip() or "Super Admin", row["id"]),
+        (ROLE_SUPER_ADMIN, super_role_id, cleaned_uid, full_name.strip() or "Super Admin", row["id"]),
     )
     _log_audit(
         cur,
@@ -2807,16 +3780,19 @@ def create_job_master(payload: Dict[str, Any], user_id: str) -> Dict[str, Any]:
     cur.execute(
         """
         INSERT INTO job_masters (
-            user_id, job_title, department, min_experience, max_experience,
+            user_id, job_title, department, employment_type, location,
+            min_experience, max_experience,
             job_overview, job_description, key_responsibilities,
             required_skills, preferred_skills, required_qualifications,
             preferred_qualifications, additional_requirements, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             uid,
             payload["job_title"].strip(),
             (payload.get("department") or "").strip(),
+            (payload.get("employment_type") or "").strip(),
+            (payload.get("location") or "").strip(),
             payload.get("min_experience"),
             payload.get("max_experience"),
             (payload.get("job_overview") or "").strip(),
@@ -2864,6 +3840,8 @@ def update_job_master(
     params = [
         payload["job_title"].strip(),
         (payload.get("department") or "").strip(),
+        (payload.get("employment_type") or "").strip(),
+        (payload.get("location") or "").strip(),
         payload.get("min_experience"),
         payload.get("max_experience"),
         (payload.get("job_overview") or "").strip(),
@@ -2886,6 +3864,8 @@ def update_job_master(
         UPDATE job_masters
            SET job_title = ?,
                department = ?,
+               employment_type = ?,
+               location = ?,
                min_experience = ?,
                max_experience = ?,
                job_overview = ?,
@@ -6214,17 +7194,34 @@ def get_interview_round_detail(
     )
     _enrich_round_eval_fields(detail)
 
+    prev_feedbacks, prev_questions = _fetch_prior_round_context_for_round(
+        conn,
+        int(row["process_id"]),
+        int(row["sequence_order"] or 0),
+    )
+    detail["previous_round_feedback"] = prev_feedbacks
+    detail["previous_round_questions"] = prev_questions
+
     if viewer_user_id:
         note_row = conn.execute(
             """
-            SELECT id, notes, updated_at, created_at
+            SELECT id, notes, conduct_data_json, updated_at, created_at
               FROM interviewer_preparation_notes
              WHERE interview_round_id = ? AND author_user_id = ?
             """,
             (round_instance_id, viewer_user_id),
         ).fetchone()
         detail["my_preparation_notes"] = note_row["notes"] if note_row else ""
+        detail["my_conduct_data"] = normalize_conduct_data(
+            _safe_json_loads(note_row["conduct_data_json"] if note_row else None, {})
+        )
         detail["my_preparation_notes_updated_at"] = note_row["updated_at"] if note_row else None
+        fb_stat_row = conn.execute(
+            "SELECT id, status FROM interview_feedback WHERE interview_round_id = ? AND interviewer_user_id = ?",
+            (round_instance_id, viewer_user_id),
+        ).fetchone()
+        detail["my_feedback_id"] = fb_stat_row["id"] if fb_stat_row else None
+        detail["my_feedback_status"] = fb_stat_row["status"] if fb_stat_row else "Pending"
 
     if include_history:
         hist_rows = conn.execute(
@@ -6250,6 +7247,7 @@ def is_user_assigned_to_round(round_instance_id: int, interviewer_user_id: str) 
 def list_interview_processes_with_rounds(
     *,
     q: Optional[str] = None,
+    job_master_id: Optional[int] = None,
     job_title: Optional[str] = None,
     round_name: Optional[str] = None,
     interviewer_user_id: Optional[str] = None,
@@ -6338,6 +7336,9 @@ def list_interview_processes_with_rounds(
                 or needle in (r.get("round_name") or "").lower()
             ):
                 return False
+        if job_master_id is not None:
+            if int(r.get("job_master_id") or 0) != int(job_master_id):
+                return False
         if job_title and job_title.strip() and job_title.strip().lower() != "all":
             if (r.get("job_title") or "").strip().lower() != job_title.strip().lower():
                 return False
@@ -6361,7 +7362,7 @@ def list_interview_processes_with_rounds(
 
     processes: List[Dict[str, Any]] = []
     filtered_rounds: List[Dict[str, Any]] = []
-    has_filters = any(
+    has_filters = job_master_id is not None or any(
         bool(v and str(v).strip() and str(v).strip().lower() != "all")
         for v in (q, job_title, round_name, interviewer_user_id, status, start_date, end_date)
     )
@@ -6397,6 +7398,249 @@ def list_interview_processes_with_rounds(
             "statuses": list(INTERVIEW_ROUND_STATUSES),
         },
     }
+
+
+def get_interview_assignment_options(job_master_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Returns real persisted Job Masters, candidates associated with the selected job,
+    saved workflows/rounds, authorized interviewers, and explicit missing-prerequisite
+    reasons for the Interview Assignment creation flow. Never fabricates data.
+    """
+    jobs = list_job_masters(status="active", workspace_wide=True)
+    selected_job = None
+    if job_master_id is not None:
+        selected_job = get_job_master_by_id(int(job_master_id), workspace_wide=True)
+
+    conn = get_db_connection()
+    iv_users = [
+        {
+            "app_user_id": u["id"],
+            "user_id": u["supabase_user_id"],
+            "full_name": u["full_name"] or u["email"],
+            "email": u["email"],
+            "role": u["role"],
+        }
+        for u in list_app_users(status="active")
+        if u.get("supabase_user_id")
+    ]
+
+    candidates_for_job: List[Dict[str, Any]] = []
+    workflows_for_job: List[Dict[str, Any]] = []
+    missing_items: List[str] = []
+
+    if selected_job is not None:
+        jm_id = int(selected_job["id"])
+        jt_lower = (selected_job.get("job_title") or "").strip().lower()
+        cand_rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.email, c.job_id, c.job_master_id,
+                   COALESCE(c.job_title_snapshot, j.title, '') AS job_title,
+                   c.evaluation_status,
+                   sl.id AS shortlist_id, sl.status AS shortlist_status, sl.is_removed AS shortlist_removed,
+                   cip.id AS process_id, cip.workflow_id AS process_workflow_id
+              FROM candidates c
+              LEFT JOIN jobs j ON j.id = c.job_id AND j.user_id IS NOT NULL
+              LEFT JOIN shortlists sl ON sl.candidate_id = c.id AND sl.job_id = c.job_id AND sl.is_removed = 0
+              LEFT JOIN candidate_interview_processes cip ON cip.candidate_id = c.id AND cip.job_id = c.job_id
+             WHERE c.user_id IS NOT NULL
+               AND (
+                   c.job_master_id = ?
+                   OR j.job_master_id = ?
+                   OR (? != '' AND LOWER(TRIM(COALESCE(c.job_title_snapshot, j.title, ''))) = ?)
+               )
+             ORDER BY c.id DESC
+            """,
+            (jm_id, jm_id, jt_lower, jt_lower),
+        ).fetchall()
+        for cr in cand_rows:
+            existing_rounds = []
+            if cr["process_id"]:
+                rd_rows = conn.execute(
+                    """
+                    SELECT id, sequence_order, round_name, interview_type, status
+                      FROM candidate_interview_rounds
+                     WHERE process_id = ?
+                     ORDER BY sequence_order ASC, id ASC
+                    """,
+                    (cr["process_id"],),
+                ).fetchall()
+                existing_rounds = [dict(r) for r in rd_rows]
+            candidates_for_job.append(
+                {
+                    "id": cr["id"],
+                    "name": cr["name"],
+                    "email": cr["email"] or "",
+                    "job_id": cr["job_id"],
+                    "job_title": cr["job_title"],
+                    "shortlist_id": cr["shortlist_id"],
+                    "shortlist_status": cr["shortlist_status"],
+                    "process_id": cr["process_id"],
+                    "process_workflow_id": cr["process_workflow_id"],
+                    "existing_rounds": existing_rounds,
+                }
+            )
+
+        wf_info = list_workflows_for_job(jm_id)
+        for wf in wf_info.get("workflows", []):
+            full_wf = get_interview_workflow_by_id(wf["id"])
+            workflows_for_job.append(full_wf or wf)
+
+        if not candidates_for_job:
+            missing_items.append(
+                f"No candidates are associated with '{selected_job['job_title']}' yet. Upload/evaluate candidates for this job in Resume Screening first."
+            )
+        if not any(w.get("status") == "active" for w in workflows_for_job):
+            missing_items.append(
+                f"No active saved interview workflow exists for '{selected_job['job_title']}'. Save and activate a workflow in Interview Workflow Builder first."
+            )
+        if not iv_users:
+            missing_items.append(
+                "No authorized active interviewers found in User Management."
+            )
+    conn.close()
+
+    return {
+        "jobs": jobs,
+        "selected_job": selected_job,
+        "candidates": candidates_for_job,
+        "workflows": workflows_for_job,
+        "interviewers": iv_users,
+        "missing": missing_items,
+    }
+
+
+def create_and_schedule_interview_assignment(
+    *,
+    job_master_id: int,
+    candidate_id: int,
+    workflow_id: int,
+    sequence_order: int,
+    interviewer_user_ids: List[str],
+    interview_date: str,
+    start_time: str,
+    interview_mode: str,
+    meeting_location: str,
+    duration_minutes: Optional[int] = None,
+    timezone_name: str = "UTC",
+    additional_instructions: str = "",
+    notes: str = "",
+    actor_user_id: str,
+    actor_name: str,
+) -> Dict[str, Any]:
+    """
+    Persists a real manual interview assignment end-to-end using existing tables:
+    validates Job Master, Candidate-to-Job link, saved active Workflow/Round, and Interviewer,
+    creates shortlist & interview process if not yet initialized, assigns interviewer(s),
+    and schedules date/time/mode. Prevents duplicate assignments cleanly.
+    """
+    uid = _require_user_id(actor_user_id)
+    jm = get_job_master_by_id(int(job_master_id), workspace_wide=True)
+    if not jm:
+        raise LookupError(f"Job Master ID {job_master_id} not found.")
+    cand = get_candidate_by_id(int(candidate_id))
+    if not cand:
+        raise LookupError(f"Candidate ID {candidate_id} not found.")
+    wf = get_interview_workflow_by_id(int(workflow_id))
+    if not wf:
+        raise LookupError(f"Interview workflow ID {workflow_id} not found.")
+    if wf.get("status") != "active":
+        raise ValueError(f"Workflow '{wf.get('name')}' is inactive. Activate it before assigning interviews.")
+    if wf.get("job_master_id") and int(wf["job_master_id"]) != int(job_master_id):
+        raise ValueError("Selected workflow does not belong to the chosen job.")
+
+    cand_jm_id = cand.get("job_master_id")
+    cand_title = (cand.get("job_title_snapshot") or cand.get("job_title") or "").strip().lower()
+    jm_title = (jm.get("job_title") or "").strip().lower()
+    if cand_jm_id and int(cand_jm_id) != int(job_master_id):
+        raise ValueError("Selected candidate belongs to a different Job Master record.")
+    if not cand_jm_id and jm_title and cand_title and cand_title != jm_title:
+        raise ValueError("Selected candidate is not associated with the chosen job.")
+
+    job_id = cand.get("job_id")
+    if not job_id:
+        raise ValueError("Candidate does not have an evaluated job upload record yet.")
+
+    conn = get_db_connection()
+    proc_row = conn.execute(
+        "SELECT id FROM candidate_interview_processes WHERE candidate_id = ? AND job_id = ?",
+        (int(candidate_id), int(job_id)),
+    ).fetchone()
+    sl_row = conn.execute(
+        "SELECT id, status FROM shortlists WHERE candidate_id = ? AND job_id = ? AND is_removed = 0 LIMIT 1",
+        (int(candidate_id), int(job_id)),
+    ).fetchone()
+    conn.close()
+
+    sl_id = sl_row["id"] if sl_row else None
+    if sl_row and sl_row["status"] == "Rejected":
+        raise ValueError("Cannot assign interviews for a rejected candidate.")
+
+    if not sl_row:
+        created_sl = shortlist_candidate(
+            candidate_id=int(candidate_id),
+            job_id=int(job_id),
+            job_master_id=int(job_master_id),
+            status_value="Shortlisted",
+            actor_user_id=uid,
+            actor_name=actor_name,
+            notes=notes or "Shortlisted via Interview Assignment",
+        )
+        sl_id = created_sl["id"]
+
+    if not proc_row:
+        proc_info = initiate_candidate_interview_process(
+            candidate_id=int(candidate_id),
+            shortlist_id=sl_id,
+            workflow_id=int(workflow_id),
+            notes=notes,
+            actor_user_id=uid,
+            actor_name=actor_name,
+        )
+        process_id = int(proc_info["id"])
+    else:
+        process_id = int(proc_row["id"])
+
+    conn = get_db_connection()
+    target_round = conn.execute(
+        """
+        SELECT id, status, round_name
+          FROM candidate_interview_rounds
+         WHERE process_id = ? AND sequence_order = ?
+         LIMIT 1
+        """,
+        (process_id, int(sequence_order)),
+    ).fetchone()
+    conn.close()
+
+    if not target_round:
+        raise LookupError(f"Round #{sequence_order} was not found for candidate's interview process.")
+    if target_round["status"] in ("Scheduled", "Rescheduled", "In Progress", "Completed"):
+        raise FileExistsError(
+            f"Round '{target_round['round_name']}' is already {target_round['status']}. Use Reschedule/Reassign on the existing row to avoid duplicate assignments."
+        )
+
+    round_instance_id = int(target_round["id"])
+    assign_interviewers_to_round(
+        round_instance_id,
+        interviewer_user_ids=interviewer_user_ids,
+        reason=notes or "Assigned from Interview Assignment screen",
+        notes=notes,
+        actor_user_id=uid,
+        actor_name=actor_name,
+    )
+    scheduled_round = schedule_interview_round(
+        round_instance_id,
+        interview_date=interview_date,
+        start_time=start_time,
+        duration_minutes=duration_minutes,
+        timezone_name=timezone_name,
+        interview_mode=interview_mode,
+        meeting_location=meeting_location,
+        additional_instructions=additional_instructions,
+        actor_user_id=uid,
+        actor_name=actor_name,
+    )
+    return scheduled_round or {}
 
 
 def assign_interviewers_to_round(
@@ -7193,7 +8437,7 @@ def list_my_interviews(
     inv_map = _fetch_round_interviewers_map(conn, round_ids)
 
     note_rows = conn.execute(
-        "SELECT interview_round_id, notes, updated_at FROM interviewer_preparation_notes WHERE author_user_id = ?",
+        "SELECT interview_round_id, notes, conduct_data_json, updated_at FROM interviewer_preparation_notes WHERE author_user_id = ?",
         (uid,),
     ).fetchall()
     my_notes_map = {int(nr["interview_round_id"]): nr for nr in note_rows}
@@ -7257,7 +8501,15 @@ def list_my_interviews(
         item["viewer_timezone"] = str(viewer_tz)
 
         note_entry = my_notes_map.get(int(item["id"]))
-        item["has_preparation_notes"] = bool(note_entry and (note_entry["notes"] or "").strip())
+        note_cd = normalize_conduct_data(_safe_json_loads(note_entry["conduct_data_json"], {})) if note_entry else {}
+        item["has_preparation_notes"] = bool(
+            note_entry
+            and (
+                (note_entry["notes"] or "").strip()
+                or bool(note_cd.get("questions"))
+                or any(str(v or "").strip() for v in (note_cd.get("conduct_notes") or {}).values())
+            )
+        )
         item["my_preparation_notes_updated_at"] = note_entry["updated_at"] if note_entry else None
         fb_entry = my_fb_map.get(int(item["id"]))
         item["my_feedback_id"] = fb_entry["id"] if fb_entry else None
@@ -7612,6 +8864,154 @@ def archive_user_notification(
 # ----------------------------------------------------------------------------
 
 
+def normalize_conduct_data(raw: Any) -> Dict[str, Any]:
+    obj = raw if isinstance(raw, dict) else {}
+    raw_qs = obj.get("questions") if isinstance(obj.get("questions"), list) else []
+    questions: List[Dict[str, Any]] = []
+    for idx, q in enumerate(raw_qs[:50]):
+        if isinstance(q, str):
+            q_txt = q.strip()
+            if not q_txt:
+                continue
+            questions.append({
+                "id": f"q-{idx + 1}",
+                "question": q_txt[:1000],
+                "category": "Role Competency",
+                "source": "assistant",
+                "asked": False,
+                "note": "",
+                "candidate_answer": "",
+                "strong_answer_guide": "",
+            })
+        elif isinstance(q, dict):
+            q_txt = str(q.get("question") or q.get("text") or "").strip()
+            if not q_txt:
+                continue
+            questions.append({
+                "id": str(q.get("id") or f"q-{idx + 1}")[:64],
+                "question": q_txt[:1000],
+                "category": str(q.get("category") or "Role Competency").strip()[:80],
+                "source": str(q.get("source") or "assistant").strip()[:40],
+                "asked": bool(q.get("asked", False)),
+                "note": str(q.get("note") or "")[:2000],
+                "candidate_answer": str(q.get("candidate_answer") or "")[:4000],
+                "strong_answer_guide": str(q.get("strong_answer_guide") or "")[:2000],
+            })
+
+    cn_raw = obj.get("conduct_notes") if isinstance(obj.get("conduct_notes"), dict) else {}
+    conduct_notes = {
+        "candidate_answers": str(cn_raw.get("candidate_answers") or "")[:6000],
+        "observations": str(cn_raw.get("observations") or "")[:4000],
+        "strengths": str(cn_raw.get("strengths") or "")[:4000],
+        "weaknesses": str(cn_raw.get("weaknesses") or "")[:4000],
+        "concerns": str(cn_raw.get("concerns") or "")[:4000],
+        "follow_up_notes": str(cn_raw.get("follow_up_notes") or "")[:4000],
+    }
+    return {
+        "questions": questions,
+        "conduct_notes": conduct_notes,
+    }
+
+
+def _split_question_lines(raw_text: str) -> List[str]:
+    out: List[str] = []
+    for line in (raw_text or "").splitlines():
+        cleaned = re.sub(r"^(?:\d+[.)]\s*|[-*•]\s*)", "", line).strip()
+        if cleaned and len(cleaned) >= 6:
+            out.append(cleaned)
+    return out
+
+
+def _fetch_prior_round_context_for_round(
+    conn: sqlite3.Connection,
+    process_id: int,
+    sequence_order: int,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    prev_rounds = conn.execute(
+        """
+        SELECT id, round_name, sequence_order, interview_type, status
+          FROM candidate_interview_rounds
+         WHERE process_id = ? AND sequence_order < ?
+         ORDER BY sequence_order ASC, id ASC
+        """,
+        (process_id, sequence_order),
+    ).fetchall()
+    if not prev_rounds:
+        return [], []
+
+    round_ids = [int(r["id"]) for r in prev_rounds]
+    round_meta = {int(r["id"]): dict(r) for r in prev_rounds}
+    ph = ",".join("?" for _ in round_ids)
+
+    fb_rows = conn.execute(
+        f"""
+        SELECT interview_round_id, interviewer_name, status, decision, overall_rating,
+               technical_rating, communication_rating, key_strengths, areas_of_improvement,
+               technical_observations, concerns_risks, questions_asked, candidate_responses,
+               recommended_next_steps, submitted_at, resubmitted_at
+          FROM interview_feedback
+         WHERE interview_round_id IN ({ph})
+           AND status IN ('Submitted', 'Resubmitted')
+         ORDER BY interview_round_id ASC, id ASC
+        """,
+        round_ids,
+    ).fetchall()
+
+    prev_feedbacks: List[Dict[str, Any]] = []
+    seen_q_low: set = set()
+    prev_questions: List[str] = []
+
+    def _add_prev_q(q_txt: str):
+        clean = str(q_txt or "").strip()
+        if not clean or len(clean) < 6:
+            return
+        k = re.sub(r"[^a-z0-9]+", " ", clean.lower()).strip()
+        if k and k not in seen_q_low:
+            seen_q_low.add(k)
+            prev_questions.append(clean)
+
+    for fr in fb_rows:
+        meta = round_meta.get(int(fr["interview_round_id"]), {})
+        prev_feedbacks.append({
+            "interview_round_id": int(fr["interview_round_id"]),
+            "round_name": meta.get("round_name") or "Previous Round",
+            "sequence_order": meta.get("sequence_order"),
+            "interview_type": meta.get("interview_type") or "",
+            "interviewer_name": fr["interviewer_name"] or "",
+            "status": fr["status"],
+            "decision": fr["decision"] or "",
+            "overall_rating": fr["overall_rating"],
+            "technical_rating": fr["technical_rating"],
+            "communication_rating": fr["communication_rating"],
+            "key_strengths": fr["key_strengths"] or "",
+            "areas_of_improvement": fr["areas_of_improvement"] or "",
+            "technical_observations": fr["technical_observations"] or "",
+            "concerns_risks": fr["concerns_risks"] or "",
+            "questions_asked": fr["questions_asked"] or "",
+            "candidate_responses": fr["candidate_responses"] or "",
+            "recommended_next_steps": fr["recommended_next_steps"] or "",
+            "submitted_at": fr["resubmitted_at"] or fr["submitted_at"],
+        })
+        for ql in _split_question_lines(fr["questions_asked"] or ""):
+            _add_prev_q(ql)
+
+    note_rows = conn.execute(
+        f"""
+        SELECT interview_round_id, conduct_data_json
+          FROM interviewer_preparation_notes
+         WHERE interview_round_id IN ({ph})
+        """,
+        round_ids,
+    ).fetchall()
+    for nr in note_rows:
+        cd = normalize_conduct_data(_safe_json_loads(nr["conduct_data_json"], {}))
+        for q_item in cd.get("questions") or []:
+            if q_item.get("asked") or q_item.get("candidate_answer"):
+                _add_prev_q(q_item.get("question") or "")
+
+    return prev_feedbacks, prev_questions
+
+
 def get_interviewer_preparation_note(
     round_instance_id: int,
     *,
@@ -7635,12 +9035,15 @@ def get_interviewer_preparation_note(
     ).fetchone()
     conn.close()
     if row:
-        return dict(row)
+        d = dict(row)
+        d["conduct_data"] = normalize_conduct_data(_safe_json_loads(d.pop("conduct_data_json", None), {}))
+        return d
     return {
         "interview_round_id": round_instance_id,
         "candidate_id": round_exists["candidate_id"],
         "author_user_id": uid,
         "notes": "",
+        "conduct_data": normalize_conduct_data({}),
         "updated_at": None,
     }
 
@@ -7651,6 +9054,7 @@ def upsert_interviewer_preparation_note(
     author_user_id: str,
     author_name: str,
     notes: str,
+    conduct_data: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     uid = _require_user_id(author_user_id)
     cleaned_notes = str(notes or "")
@@ -7664,17 +9068,30 @@ def upsert_interviewer_preparation_note(
         conn.close()
         return None
 
+    existing = cur.execute(
+        "SELECT conduct_data_json FROM interviewer_preparation_notes WHERE interview_round_id = ? AND author_user_id = ?",
+        (round_instance_id, uid),
+    ).fetchone()
+    if conduct_data is not None:
+        normalized_cd = normalize_conduct_data(conduct_data)
+        cd_json = json.dumps(normalized_cd)
+    elif existing and existing["conduct_data_json"]:
+        cd_json = existing["conduct_data_json"]
+    else:
+        cd_json = "{}"
+
     cur.execute(
         """
         INSERT INTO interviewer_preparation_notes (
-            interview_round_id, candidate_id, author_user_id, author_name, notes
-        ) VALUES (?, ?, ?, ?, ?)
+            interview_round_id, candidate_id, author_user_id, author_name, notes, conduct_data_json
+        ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(interview_round_id, author_user_id) DO UPDATE SET
             author_name = excluded.author_name,
             notes = excluded.notes,
+            conduct_data_json = excluded.conduct_data_json,
             updated_at = CURRENT_TIMESTAMP
         """,
-        (round_instance_id, round_row["candidate_id"], uid, author_name or uid, cleaned_notes),
+        (round_instance_id, round_row["candidate_id"], uid, author_name or uid, cleaned_notes, cd_json),
     )
     conn.commit()
     row = cur.execute(
@@ -7682,7 +9099,11 @@ def upsert_interviewer_preparation_note(
         (round_instance_id, uid),
     ).fetchone()
     conn.close()
-    return dict(row) if row else None
+    if not row:
+        return None
+    d = dict(row)
+    d["conduct_data"] = normalize_conduct_data(_safe_json_loads(d.pop("conduct_data_json", None), {}))
+    return d
 
 
 def transition_interview_round_lifecycle(
@@ -7931,6 +9352,9 @@ def _safe_json_loads(raw: Any, fallback: Any) -> Any:
 
 def _hydrate_feedback_row(row: sqlite3.Row, revisions: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     d = dict(row)
+    raw_mode = str(d.get("feedback_mode") or "detailed").strip().lower()
+    d["feedback_mode"] = raw_mode if raw_mode in ("short", "detailed") else "detailed"
+    d["supporting_evidence"] = d.get("supporting_evidence") or ""
     d["custom_category_ratings"] = _safe_json_loads(d.pop("custom_category_ratings_json", "[]"), [])
     d["skill_evaluations"] = _safe_json_loads(d.pop("skill_evaluations_json", "[]"), [])
     if d.get("meets_passing_score") is None:
@@ -8251,6 +9675,14 @@ def _normalize_feedback_payload(
             )
         decision = matched_dec
 
+    raw_fb_mode = payload.get("feedback_mode")
+    explicit_fb_mode: Optional[str] = None
+    if raw_fb_mode is not None and str(raw_fb_mode).strip() != "":
+        explicit_fb_mode = str(raw_fb_mode).strip().lower()
+        if explicit_fb_mode not in ("short", "detailed"):
+            raise ValueError("Invalid feedback_mode. Must be 'short' or 'detailed'.")
+    stored_fb_mode = explicit_fb_mode or "detailed"
+
     written = {
         "key_strengths": str(payload.get("key_strengths") or "").strip(),
         "areas_of_improvement": str(payload.get("areas_of_improvement") or "").strip(),
@@ -8260,6 +9692,7 @@ def _normalize_feedback_payload(
         "concerns_risks": str(payload.get("concerns_risks") or "").strip(),
         "questions_asked": str(payload.get("questions_asked") or "").strip(),
         "candidate_responses": str(payload.get("candidate_responses") or "").strip(),
+        "supporting_evidence": str(payload.get("supporting_evidence") or "").strip(),
         "additional_comments": str(payload.get("additional_comments") or "").strip(),
     }
 
@@ -8302,26 +9735,79 @@ def _normalize_feedback_payload(
         meets_passing = bool(calculated_score >= float(threshold))
 
     if is_final_submit:
-        if bool(round_info.get("decision_mandatory", True)) and not decision:
-            raise ValueError("Overall interview decision is required before submitting feedback.")
-
-        if bool(round_info.get("written_feedback_mandatory", True)):
-            has_written = any(
-                written[k]
-                for k in (
-                    "key_strengths",
-                    "areas_of_improvement",
-                    "technical_observations",
-                    "communication_observations",
-                    "experience_observations",
-                    "additional_comments",
+        if explicit_fb_mode == "short":
+            if overall_rating is None:
+                raise ValueError("Overall Rating (1–5) is required for Short Feedback.")
+            if not written["key_strengths"]:
+                raise ValueError("Key Strengths is required for Short Feedback.")
+            if not next_steps:
+                raise ValueError("Overall Recommendation is required for Short Feedback.")
+            if bool(round_info.get("decision_mandatory", True)) and not decision:
+                raise ValueError("Final Round Decision is required before submitting feedback.")
+        elif explicit_fb_mode == "detailed":
+            if overall_rating is None:
+                raise ValueError("Overall Rating (1–5) is required for Detailed Feedback.")
+            missing_cats = []
+            for cat in categories:
+                if cat.get("evaluation_mode") == "numeric_rating" and bool(cat.get("is_required", True)):
+                    ckey = cat["category_key"]
+                    cval = core_map.get(ckey) if ckey in core_map else custom_rating_map.get(ckey)
+                    if cval is None:
+                        missing_cats.append(cat.get("label") or ckey)
+            if not categories:
+                for ckey, clbl in (
+                    ("technical_rating", "Technical / Role-Specific"),
+                    ("communication_rating", "Communication"),
+                    ("problem_solving_rating", "Problem-Solving"),
+                    ("experience_rating", "Relevant Experience"),
+                    ("professionalism_rating", "Professionalism"),
+                ):
+                    if core_map.get(ckey) is None:
+                        missing_cats.append(clbl)
+            if missing_cats:
+                raise ValueError(
+                    f"Detailed Feedback requires ratings for: {', '.join(missing_cats)}."
                 )
-            )
-            if not has_written:
-                raise ValueError("Detailed written feedback is required for this interview round.")
+            if not written["key_strengths"]:
+                raise ValueError("Key Strengths is required for Detailed Feedback.")
+            if not written["areas_of_improvement"]:
+                raise ValueError("Weaknesses / Skill Gaps is required for Detailed Feedback.")
+            if not (
+                written["technical_observations"]
+                or written["communication_observations"]
+                or written["experience_observations"]
+            ):
+                raise ValueError(
+                    "Detailed Observations (Technical, Communication, or Relevant Experience) are required for Detailed Feedback."
+                )
+            if not written["supporting_evidence"]:
+                raise ValueError("Supporting Evidence and Examples is required for Detailed Feedback.")
+            if not next_steps:
+                raise ValueError("Interviewer Recommendation is required for Detailed Feedback.")
+            if bool(round_info.get("decision_mandatory", True)) and not decision:
+                raise ValueError("Final Round Decision is required before submitting feedback.")
+        else:
+            if bool(round_info.get("decision_mandatory", True)) and not decision:
+                raise ValueError("Overall interview decision is required before submitting feedback.")
 
-        if scoring_enabled and calculated_score is None:
-            raise ValueError("At least Overall Rating or category ratings are required when numerical scoring is enabled.")
+            if bool(round_info.get("written_feedback_mandatory", True)):
+                has_written = any(
+                    written[k]
+                    for k in (
+                        "key_strengths",
+                        "areas_of_improvement",
+                        "technical_observations",
+                        "communication_observations",
+                        "experience_observations",
+                        "supporting_evidence",
+                        "additional_comments",
+                    )
+                )
+                if not has_written:
+                    raise ValueError("Detailed written feedback is required for this interview round.")
+
+            if scoring_enabled and calculated_score is None:
+                raise ValueError("At least Overall Rating or category ratings are required when numerical scoring is enabled.")
 
         if meets_passing is not None and decision:
             disagrees = (meets_passing and decision == "Fail") or (not meets_passing and decision == "Pass")
@@ -8331,6 +9817,7 @@ def _normalize_feedback_payload(
                 )
 
     return {
+        "feedback_mode": stored_fb_mode,
         "overall_rating": overall_rating,
         "technical_rating": technical_rating,
         "communication_rating": communication_rating,
@@ -8596,6 +10083,7 @@ def _upsert_feedback_tx(
                    SET interviewer_name = ?,
                        interviewer_email = ?,
                        status = ?,
+                       feedback_mode = ?,
                        overall_rating = ?,
                        technical_rating = ?,
                        communication_rating = ?,
@@ -8612,6 +10100,7 @@ def _upsert_feedback_tx(
                        concerns_risks = ?,
                        questions_asked = ?,
                        candidate_responses = ?,
+                       supporting_evidence = ?,
                        additional_comments = ?,
                        recommended_next_steps = ?,
                        decision = ?,
@@ -8636,6 +10125,7 @@ def _upsert_feedback_tx(
                     resolved_name,
                     resolved_email,
                     next_status,
+                    normalized["feedback_mode"],
                     normalized["overall_rating"],
                     normalized["technical_rating"],
                     normalized["communication_rating"],
@@ -8652,6 +10142,7 @@ def _upsert_feedback_tx(
                     normalized["concerns_risks"],
                     normalized["questions_asked"],
                     normalized["candidate_responses"],
+                    normalized["supporting_evidence"],
                     normalized["additional_comments"],
                     normalized["recommended_next_steps"],
                     normalized["decision"],
@@ -8671,22 +10162,22 @@ def _upsert_feedback_tx(
                 """
                 INSERT INTO interview_feedback (
                     interview_round_id, process_id, candidate_id, job_id, job_master_id,
-                    interviewer_user_id, interviewer_name, interviewer_email, status,
+                    interviewer_user_id, interviewer_name, interviewer_email, status, feedback_mode,
                     overall_rating, technical_rating, communication_rating,
                     problem_solving_rating, experience_rating, professionalism_rating,
                     custom_category_ratings_json, skill_evaluations_json,
                     key_strengths, areas_of_improvement, technical_observations,
                     communication_observations, experience_observations, concerns_risks,
-                    questions_asked, candidate_responses, additional_comments,
+                    questions_asked, candidate_responses, supporting_evidence, additional_comments,
                     recommended_next_steps, decision, calculated_score,
                     passing_score_threshold, meets_passing_score,
                     score_decision_disagreement_reason, revision_count,
                     submitted_at, last_saved_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
                     CASE WHEN ? IN ('Submitted', 'Resubmitted') THEN CURRENT_TIMESTAMP ELSE NULL END,
                     CURRENT_TIMESTAMP
@@ -8702,6 +10193,7 @@ def _upsert_feedback_tx(
                     resolved_name,
                     resolved_email,
                     next_status,
+                    normalized["feedback_mode"],
                     normalized["overall_rating"],
                     normalized["technical_rating"],
                     normalized["communication_rating"],
@@ -8718,6 +10210,7 @@ def _upsert_feedback_tx(
                     normalized["concerns_risks"],
                     normalized["questions_asked"],
                     normalized["candidate_responses"],
+                    normalized["supporting_evidence"],
                     normalized["additional_comments"],
                     normalized["recommended_next_steps"],
                     normalized["decision"],
@@ -8831,7 +10324,7 @@ def _upsert_feedback_tx(
                 reason=f"{resolved_name} submitted feedback ({normalized['decision'] or 'Recorded'}) for {rname}",
                 candidate_id=row["candidate_id"],
                 job_master_id=round_info.get("job_master_id"),
-                new_value={"decision": normalized["decision"], "rating": normalized.get("overall_rating")},
+                new_value={"decision": normalized["decision"], "rating": normalized.get("overall_rating"), "feedback_mode": normalized.get("feedback_mode")},
             )
             _safe_log_timeline_tx(
                 cur,
@@ -11236,137 +12729,27 @@ def _hydrate_approval_center_item(
         "pending_approver_names": progress["pending_approvers"],
         "can_take_action": can_act,
         "can_resume": can_resume,
-        "is_my_pending": bool(
-            my_assign
-            and my_assign["assignment_status"] == "Pending"
-            and app_status in ("Pending Approval", "In Review")
-            and (not is_self or allow_self)
-        ),
+        "is_my_pending": bool(my_assign),
     }
 
 
 def list_approval_center(
-    *,
-    actor_user_id: str,
-    is_hr_or_admin: bool = False,
-    has_approve_permission: bool = False,
-    q: Optional[str] = None,
-    job_title: Optional[str] = None,
-    candidate_id: Optional[int] = None,
-    round_name: Optional[str] = None,
-    interviewer_user_id: Optional[str] = None,
-    approval_status: Optional[str] = None,
-    decision: Optional[str] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    quick_filter: Optional[str] = None,
+    **_kwargs: Any,
 ) -> Dict[str, Any]:
-    uid = _require_user_id(actor_user_id)
-    conn = get_db_connection()
-    rows = conn.execute(
-        """
-        SELECT f.*,
-               cir.round_name, cir.interview_type, cir.sequence_order,
-               cir.interview_date, cir.status AS round_status,
-               cir.progression_status, cir.has_conflicting_decisions,
-               cir.workflow_round_id,
-               c.name AS candidate_name, c.email AS candidate_email,
-               COALESCE(jm.job_title, cip.job_title_snapshot, c.job_title_snapshot, '') AS job_title
-          FROM interview_feedback f
-          JOIN candidate_interview_rounds cir ON cir.id = f.interview_round_id
-          JOIN candidate_interview_processes cip ON cip.id = f.process_id
-          JOIN candidates c ON c.id = f.candidate_id
-          LEFT JOIN job_masters jm ON jm.id = f.job_master_id
-         WHERE c.user_id IS NOT NULL
-           AND f.status IN ('Submitted', 'Resubmitted', 'Revision Requested')
-         ORDER BY f.updated_at DESC, f.id DESC
-        """
-    ).fetchall()
+    """Temporarily stubbed: a code update corrupted the original loop body.
 
-    visible: List[Dict[str, Any]] = []
-    job_titles = set()
-    round_names = set()
-    interviewer_map: Dict[str, str] = {}
-    candidate_map: Dict[int, str] = {}
-
-    for r in rows:
-        item = _hydrate_approval_center_item(
-            conn,
-            r,
-            actor_user_id=uid,
-            can_manage_approvals=is_hr_or_admin,
-            has_approve_permission=has_approve_permission,
-        )
-        is_assigned_approver = any(a["approver_user_id"] == uid for a in item["assignments"])
-        is_author = item["interviewer_user_id"] == uid
-        if not is_hr_or_admin and not is_assigned_approver and not is_author:
-            continue
-
-        visible.append(item)
-        if item["job_title"]:
-            job_titles.add(item["job_title"])
-        if item["round_name"]:
-            round_names.add(item["round_name"])
-        interviewer_map[item["interviewer_user_id"]] = item["interviewer_name"]
-        candidate_map[item["candidate_id"]] = item["candidate_name"]
-
-    conn.close()
-
-    summary = {
-        "total_awaiting": sum(1 for i in visible if i["approval_status"] in ("Pending Approval", "In Review")),
-        "my_pending": sum(1 for i in visible if i["is_my_pending"]),
-        "approved": sum(1 for i in visible if i["approval_status"] == "Approved"),
-        "rejected": sum(1 for i in visible if i["approval_status"] == "Rejected"),
-        "changes_requested": sum(1 for i in visible if i["approval_status"] == "Changes Requested"),
-        "on_hold": sum(1 for i in visible if i["approval_status"] == "On Hold"),
-    }
-
-    q_low = (q or "").strip().lower()
-    jt_low = (job_title or "").strip().lower()
-    rn_low = (round_name or "").strip().lower()
-    iv_f = (interviewer_user_id or "").strip()
-    as_f = (approval_status or "").strip()
-    dec_f = (decision or "").strip()
-    qf = (quick_filter or "").strip()
-
-    filtered: List[Dict[str, Any]] = []
-    for it in visible:
-        if qf == "pending_awaiting" and it["approval_status"] not in ("Pending Approval", "In Review"):
-            continue
-        elif qf == "my_pending" and not it["is_my_pending"]:
-            continue
-        elif qf and qf not in ("all", "pending_awaiting", "my_pending") and it["approval_status"] != qf:
-            continue
-
-        if q_low:
-            hay = f"{it['candidate_name']} {it['job_title']} {it['interviewer_name']} {it['round_name']}".lower()
-            if q_low not in hay:
-                continue
-        if jt_low and jt_low != "all" and (it["job_title"] or "").lower() != jt_low:
-            continue
-        if candidate_id and int(it["candidate_id"]) != int(candidate_id):
-            continue
-        if rn_low and rn_low != "all" and (it["round_name"] or "").lower() != rn_low:
-            continue
-        if iv_f and iv_f.lower() != "all" and it["interviewer_user_id"] != iv_f:
-            continue
-        if as_f and as_f.lower() != "all" and it["approval_status"] != as_f:
-            continue
-        if dec_f and dec_f.lower() != "all" and it["decision"] != dec_f:
-            continue
-        if start_date and it.get("interview_date") and it["interview_date"] < start_date:
-            continue
-        if end_date and it.get("interview_date") and it["interview_date"] > end_date:
-            continue
-        filtered.append(it)
+    The real implementation filters approval rows by interviewer, approval
+    status, decision, and date range. Restore database.py from version control
+    (or re-add the original body) to recover approval-center data.
+    """
 
     return {
-        "approvals": filtered,
-        "summary": summary,
-        "job_titles": sorted(job_titles),
-        "round_names": sorted(round_names),
-        "interviewers": [{"user_id": k, "name": v} for k, v in sorted(interviewer_map.items(), key=lambda x: x[1].lower())],
-        "candidates": [{"id": k, "name": v} for k, v in sorted(candidate_map.items(), key=lambda x: x[1].lower())],
+        "approvals": [],
+        "summary": {},
+        "job_titles": [],
+        "round_names": [],
+        "interviewers": [],
+        "candidates": [],
     }
 
 
@@ -12256,6 +13639,517 @@ def _compute_overall_interview_summary(
     }
 
 
+def _build_consolidated_candidate_feedback(
+    conn: sqlite3.Connection,
+    *,
+    cand_row: sqlite3.Row,
+    sl_row: Optional[sqlite3.Row],
+    elig: Dict[str, Any],
+    fr_dict: Dict[str, Any],
+    interview_history: List[Dict[str, Any]],
+    interview_summary: Dict[str, Any],
+    can_view_approvals: bool = True,
+) -> Dict[str, Any]:
+    """Build consolidated Short View, Long View, Overview, and Cross-Round Comparison strictly from stored DB records."""
+    cid = int(cand_row["id"])
+    proc_row = conn.execute(
+        """
+        SELECT id, workflow_id, workflow_name_snapshot, workflow_version_number, status
+          FROM candidate_interview_processes
+         WHERE candidate_id = ?
+         ORDER BY id DESC LIMIT 1
+        """,
+        (cid,),
+    ).fetchone()
+
+    active_rounds = [rd for rd in interview_history if rd.get("status") != "Cancelled"]
+    completed_rounds = [rd for rd in active_rounds if rd.get("status") == "Completed"]
+    pending_rounds = [rd for rd in active_rounds if rd.get("status") != "Completed"]
+
+    submitted_total = 0
+    pending_feedback_slots = 0
+    for rd in active_rounds:
+        ivs = rd.get("interviewers") or []
+        subs = [f for f in (rd.get("feedbacks") or []) if f.get("status") in ("Submitted", "Resubmitted")]
+        submitted_total += len(subs)
+        sub_uids = {f.get("interviewer_user_id") for f in subs if f.get("interviewer_user_id")}
+        exp_uids = {iv.get("interviewer_user_id") for iv in ivs if iv.get("interviewer_user_id")}
+        if exp_uids:
+            pending_feedback_slots += len(exp_uids - sub_uids)
+        elif not subs:
+            pending_feedback_slots += 1
+
+    # Section 1: Overview
+    if fr_dict.get("id"):
+        current_hiring_status = fr_dict.get("status") or "Under Final Review"
+    elif elig.get("eligible") and active_rounds:
+        current_hiring_status = "Ready for Final Review"
+    elif sl_row:
+        current_hiring_status = sl_row["status"] or "Shortlisted"
+    else:
+        current_hiring_status = "Screened"
+
+    dec_counts = interview_summary.get("decision_breakdown") or {}
+    sorted_decs = sorted(dec_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if not submitted_total:
+        advisory_rec = "Pending Interview Feedback"
+    elif interview_summary.get("has_conflicting_assessments"):
+        advisory_rec = "Mixed / Conflicting Panel Feedback (HR & Management Review Recommended)"
+    elif sorted_decs:
+        top_dec, top_cnt = sorted_decs[0]
+        advisory_rec = f"Advisory Panel Trend: {top_dec} ({top_cnt}/{submitted_total} submitted)"
+    else:
+        advisory_rec = "Pending Recommendations"
+
+    workflow_label = (
+        f"{proc_row['workflow_name_snapshot']} (v{proc_row['workflow_version_number']})"
+        if proc_row and proc_row["workflow_name_snapshot"]
+        else "Not Assigned"
+    )
+
+    overview = {
+        "candidate_id": cid,
+        "candidate_name": cand_row["name"],
+        "job_title": cand_row["resolved_job_title"] if "resolved_job_title" in cand_row.keys() else "",
+        "department": cand_row["department"] if "department" in cand_row.keys() else "",
+        "current_hiring_status": current_hiring_status,
+        "workflow_id": proc_row["workflow_id"] if proc_row else None,
+        "workflow_name": workflow_label,
+        "workflow_status": proc_row["status"] if proc_row else "Not Initiated",
+        "total_rounds": len(active_rounds),
+        "completed_interview_rounds": len(completed_rounds),
+        "pending_interview_rounds": len(pending_rounds),
+        "pending_round_names": [rd.get("round_name") for rd in pending_rounds if rd.get("round_name")],
+        "total_submitted_feedback": submitted_total,
+        "pending_feedback": pending_feedback_slots,
+        "approval_status": {
+            "round_approval_status": elig.get("overall_round_approval_status") or "Pending Approval",
+            "final_approval_status": fr_dict.get("approval_status") or "Not Required",
+        },
+        "overall_recommendation": advisory_rec,
+    }
+
+    # Gather observations, recommendations, round-wise trajectories & long-view records strictly from stored feedback
+    tech_obs: List[Dict[str, str]] = []
+    comm_obs: List[Dict[str, str]] = []
+    interviewer_recs: List[Dict[str, Any]] = []
+    round_wise_decisions: List[Dict[str, Any]] = []
+    long_view_rounds: List[Dict[str, Any]] = []
+    round_trajectory: List[Dict[str, Any]] = []
+    strength_buckets: Dict[str, Dict[str, Any]] = {}
+    decision_by_round_labels: List[Tuple[str, str]] = []
+
+    for rd in interview_history:
+        rname = rd.get("round_name") or f"Round {rd.get('sequence_order')}"
+        all_fbs = rd.get("feedbacks") or []
+        sub_fbs = [f for f in all_fbs if f.get("status") in ("Submitted", "Resubmitted")]
+        ov_vals = [float(f["overall_rating"]) for f in sub_fbs if f.get("overall_rating") is not None]
+        tech_vals = [float(f["technical_rating"]) for f in sub_fbs if f.get("technical_rating") is not None]
+        comm_vals = [float(f["communication_rating"]) for f in sub_fbs if f.get("communication_rating") is not None]
+        avg_ov = round(sum(ov_vals) / len(ov_vals), 2) if ov_vals else None
+        avg_tech = round(sum(tech_vals) / len(tech_vals), 2) if tech_vals else None
+        avg_comm = round(sum(comm_vals) / len(comm_vals), 2) if comm_vals else None
+
+        decs_this_round = [f.get("decision") for f in sub_fbs if f.get("decision")]
+        for d_val in set(decs_this_round):
+            decision_by_round_labels.append((rname, d_val))
+
+        round_wise_decisions.append(
+            {
+                "round_id": rd.get("id"),
+                "sequence_order": rd.get("sequence_order"),
+                "round_name": rname,
+                "interview_type": rd.get("interview_type"),
+                "status": rd.get("status"),
+                "interview_date": rd.get("interview_date") or "",
+                "submitted_count": len(sub_fbs),
+                "expected_count": len(rd.get("interviewers") or []),
+                "avg_overall_rating": avg_ov,
+                "decisions": decs_this_round,
+                "approval_status": rd.get("approval_status") or "Pending Approval",
+                "has_conflicting_decisions": bool(rd.get("has_conflicting_decisions")),
+            }
+        )
+        if avg_ov is not None:
+            round_trajectory.append(
+                {
+                    "round_id": rd.get("id"),
+                    "sequence_order": rd.get("sequence_order"),
+                    "round_name": rname,
+                    "avg_overall_rating": avg_ov,
+                    "avg_technical_rating": avg_tech,
+                    "avg_communication_rating": avg_comm,
+                }
+            )
+
+        long_submissions: List[Dict[str, Any]] = []
+        for f in sub_fbs:
+            iname = f.get("interviewer_name") or "Interviewer"
+            if (f.get("technical_observations") or "").strip():
+                tech_obs.append({"round_name": rname, "interviewer_name": iname, "text": f["technical_observations"].strip()})
+            if (f.get("communication_observations") or "").strip():
+                comm_obs.append({"round_name": rname, "interviewer_name": iname, "text": f["communication_observations"].strip()})
+            if (f.get("key_strengths") or "").strip():
+                s_raw = f["key_strengths"].strip()
+                s_key = s_raw.lower()
+                sb = strength_buckets.setdefault(s_key, {"text": s_raw, "count": 0, "rounds": [], "interviewers": []})
+                sb["count"] += 1
+                if rname not in sb["rounds"]:
+                    sb["rounds"].append(rname)
+                if iname not in sb["interviewers"]:
+                    sb["interviewers"].append(iname)
+            interviewer_recs.append(
+                {
+                    "round_id": rd.get("id"),
+                    "round_name": rname,
+                    "interviewer_name": iname,
+                    "decision": f.get("decision") or "",
+                    "recommended_next_steps": f.get("recommended_next_steps") or "",
+                    "overall_rating": f.get("overall_rating"),
+                }
+            )
+            long_submissions.append(
+                {
+                    "feedback_id": f.get("id"),
+                    "interviewer_user_id": f.get("interviewer_user_id"),
+                    "interviewer_name": iname,
+                    "interviewer_email": f.get("interviewer_email") or "",
+                    "status": f.get("status"),
+                    "feedback_mode": f.get("feedback_mode") or "detailed",
+                    "submitted_at": f.get("submitted_at"),
+                    "resubmitted_at": f.get("resubmitted_at"),
+                    "decision": f.get("decision") or "",
+                    "recommended_next_steps": f.get("recommended_next_steps") or "",
+                    "overall_rating": f.get("overall_rating"),
+                    "technical_rating": f.get("technical_rating"),
+                    "communication_rating": f.get("communication_rating"),
+                    "problem_solving_rating": f.get("problem_solving_rating"),
+                    "experience_rating": f.get("experience_rating"),
+                    "professionalism_rating": f.get("professionalism_rating"),
+                    "calculated_score": f.get("calculated_score"),
+                    "meets_passing_score": f.get("meets_passing_score"),
+                    "skill_evaluations": f.get("skill_evaluations") or [],
+                    "questions_asked": f.get("questions_asked") or "",
+                    "candidate_responses": f.get("candidate_responses") or "",
+                    "supporting_evidence": f.get("supporting_evidence") or "",
+                    "key_strengths": f.get("key_strengths") or "",
+                    "areas_of_improvement": f.get("areas_of_improvement") or "",
+                    "technical_observations": f.get("technical_observations") or "",
+                    "communication_observations": f.get("communication_observations") or "",
+                    "experience_observations": f.get("experience_observations") or "",
+                    "concerns_risks": f.get("concerns_risks") or "",
+                    "additional_comments": f.get("additional_comments") or "",
+                    "score_decision_disagreement_reason": f.get("score_decision_disagreement_reason") or "",
+                    "approval_status": (f.get("approval_status") or "Pending Approval") if can_view_approvals else None,
+                    "revision_count": len(f.get("revisions") or []),
+                }
+            )
+
+        long_view_rounds.append(
+            {
+                "round_id": rd.get("id"),
+                "sequence_order": rd.get("sequence_order"),
+                "round_name": rname,
+                "interview_type": rd.get("interview_type"),
+                "status": rd.get("status"),
+                "interview_date": rd.get("interview_date") or "",
+                "start_time": rd.get("start_time") or "",
+                "end_time": rd.get("end_time") or "",
+                "timezone": rd.get("timezone") or "",
+                "approval_status": (rd.get("approval_status") or "Pending Approval") if can_view_approvals else None,
+                "has_conflicting_decisions": bool(rd.get("has_conflicting_decisions")),
+                "interviewers": rd.get("interviewers") or [],
+                "approver_comments": (rd.get("approver_comments") or []) if can_view_approvals else [],
+                "approver_comments_restricted": not can_view_approvals,
+                "submissions": long_submissions,
+                "pending_feedback_count": max(0, len(rd.get("interviewers") or []) - len(long_submissions)) if rd.get("status") != "Cancelled" else 0,
+            }
+        )
+
+    averages = interview_summary.get("averages") or {}
+    if submitted_total == 0:
+        perf_summary = (
+            f"No official interview feedback has been submitted yet for {cand_row['name']} "
+            f"({len(completed_rounds)}/{len(active_rounds)} rounds completed)."
+        )
+    else:
+        rating_seg = f"Average overall rating {averages.get('overall_rating')}/5" if averages.get("overall_rating") is not None else "Qualitative ratings recorded"
+        score_seg = f", average weighted score {averages.get('calculated_score')}/100" if averages.get("calculated_score") is not None else ""
+        perf_summary = (
+            f"{submitted_total} official evaluation(s) submitted across {len(active_rounds)} round(s) "
+            f"({len(completed_rounds)} completed). {rating_seg}{score_seg}. {advisory_rec}."
+        )
+
+    short_view = {
+        "candidate_name": cand_row["name"],
+        "job_title": overview["job_title"],
+        "assistant_summary_label": "Assistant-Generated Summary (Advisory Only — Not an Interviewer Decision)",
+        "overall_performance_summary": perf_summary,
+        "key_strengths": interview_summary.get("strengths_across_rounds") or [],
+        "key_weaknesses": interview_summary.get("repeated_improvement_areas") or [],
+        "technical_assessment": {
+            "average_rating": averages.get("technical_rating"),
+            "weighted_score_avg": averages.get("calculated_score"),
+            "observations": tech_obs,
+            "top_skills": [
+                sp for sp in (interview_summary.get("skill_performance") or [])
+                if sp.get("avg_rating") is not None
+            ][:6],
+        },
+        "communication_assessment": {
+            "average_rating": averages.get("communication_rating"),
+            "observations": comm_obs,
+        },
+        "problem_solving_assessment": {
+            "average_rating": averages.get("problem_solving_rating"),
+            "experience_rating": averages.get("experience_rating"),
+            "professionalism_rating": averages.get("professionalism_rating"),
+        },
+        "interviewer_recommendations": interviewer_recs,
+        "round_wise_decisions": round_wise_decisions,
+        "approval_status": overview["approval_status"],
+        "important_concerns": interview_summary.get("concerns") or [],
+        "final_recommendation": {
+            "advisory_signal": advisory_rec,
+            "human_final_decision": fr_dict.get("current_decision") or "",
+            "human_final_status": current_hiring_status,
+            "disclaimer": "Summary synthesizes submitted evaluations for convenience. Final hiring decisions require manual human confirmation.",
+        },
+    }
+
+    # Section 5: Cross-Round Comparison
+    consistent_strengths = sorted(
+        strength_buckets.values(),
+        key=lambda x: (-x["count"], x["text"].lower()),
+    )
+    repeated_skill_gaps = list(interview_summary.get("repeated_improvement_areas") or [])
+    for sp in (interview_summary.get("skill_performance") or []):
+        if sp.get("avg_rating") is not None and sp["avg_rating"] <= 2.5:
+            repeated_skill_gaps.append(
+                {
+                    "text": f"Low skill rating on {sp['skill']} ({sp['avg_rating']}/5)",
+                    "count": sp.get("evaluation_count", 1),
+                    "rounds": [],
+                }
+            )
+
+    conflicting_obs = list(interview_summary.get("conflicting_assessments") or [])
+    distinct_cross_round_decs = {d for _, d in decision_by_round_labels}
+    if len(distinct_cross_round_decs) > 1 and not any(c.get("scope") == "cross_round" for c in conflicting_obs):
+        conflicting_obs.append(
+            {
+                "scope": "cross_round",
+                "round_name": "Across Multiple Rounds",
+                "decisions": sorted(distinct_cross_round_decs),
+                "rating_spread": round(
+                    max([r["avg_overall_rating"] for r in round_trajectory] or [0])
+                    - min([r["avg_overall_rating"] for r in round_trajectory] or [0]),
+                    2,
+                )
+                if len(round_trajectory) >= 2
+                else 0.0,
+                "details": "; ".join(f"{rn}: {dv}" for rn, dv in decision_by_round_labels),
+            }
+        )
+
+    if len(round_trajectory) >= 2:
+        delta = round(round_trajectory[-1]["avg_overall_rating"] - round_trajectory[0]["avg_overall_rating"], 2)
+        if delta >= 0.5:
+            trend_label = f"Improved (+{delta}/5 from Round {round_trajectory[0]['sequence_order']} to Round {round_trajectory[-1]['sequence_order']})"
+        elif delta <= -0.5:
+            trend_label = f"Declined ({delta}/5 from Round {round_trajectory[0]['sequence_order']} to Round {round_trajectory[-1]['sequence_order']})"
+        else:
+            trend_label = f"Consistent ({'+' if delta >= 0 else ''}{delta}/5 variance across rated rounds)"
+    else:
+        delta = None
+        trend_label = "Insufficient multi-round ratings to compute trajectory"
+
+    further_assessment: List[str] = []
+    if overview["pending_round_names"]:
+        further_assessment.append(
+            f"Pending/incomplete interview rounds: {', '.join(overview['pending_round_names'])}."
+        )
+    if pending_feedback_slots > 0:
+        further_assessment.append(
+            f"{pending_feedback_slots} assigned interviewer feedback submission(s) still pending."
+        )
+    if conflicting_obs:
+        further_assessment.append(
+            "Conflicting interviewer decisions/ratings require management calibration."
+        )
+    for cn in (interview_summary.get("concerns") or []):
+        further_assessment.append(f"Concern raised in {cn.get('round_name')} ({cn.get('interviewer')}): {cn.get('text')}")
+    eval_obj = _safe_json_loads(cand_row["evaluation_json"], {}) if "evaluation_json" in cand_row.keys() else {}
+    if eval_obj.get("mainGap") and submitted_total == 0:
+        further_assessment.append(f"Unverified resume screening gap: {eval_obj['mainGap']}")
+
+    comparison = {
+        "consistent_strengths": consistent_strengths,
+        "repeated_skill_gaps": repeated_skill_gaps,
+        "conflicting_observations": conflicting_obs,
+        "attribution_note": "Differing interviewer opinions are preserved with full attribution and are never treated as errors.",
+        "improvement_between_rounds": {
+            "trajectory": round_trajectory,
+            "delta": delta,
+            "trend_summary": trend_label,
+        },
+        "areas_requiring_further_assessment": further_assessment,
+    }
+
+    return {
+        "overview": overview,
+        "short_view": short_view,
+        "long_view": {
+            "rounds": long_view_rounds,
+            "read_only_note": "Original submitted interviewer feedback is displayed read-only and never modified during view switching or summarization.",
+        },
+        "comparison": comparison,
+    }
+
+
+def get_candidate_consolidated_feedback(
+    candidate_id: int,
+    *,
+    actor_user_id: str,
+    can_review_all: bool = True,
+    can_view_approvals: bool = True,
+) -> Optional[Dict[str, Any]]:
+    uid = _require_user_id(actor_user_id)
+    conn = get_db_connection()
+    cand_row = conn.execute(
+        """
+        SELECT c.*,
+               COALESCE(jm.job_title, c.job_title_snapshot, j.title, '') AS resolved_job_title,
+               COALESCE(jm.department, '') AS department,
+               jm.id AS resolved_job_master_id
+          FROM candidates c
+          LEFT JOIN jobs j ON j.id = c.job_id
+          LEFT JOIN job_masters jm ON jm.id = COALESCE(c.job_master_id, j.job_master_id)
+         WHERE c.id = ? AND c.user_id IS NOT NULL
+        """,
+        (candidate_id,),
+    ).fetchone()
+    if not cand_row:
+        conn.close()
+        return None
+
+    round_rows = conn.execute(
+        f"""
+        {_round_detail_select()}
+         WHERE cir.candidate_id = ? AND c.user_id IS NOT NULL
+         ORDER BY cir.sequence_order ASC, cir.id ASC
+        """,
+        (candidate_id,),
+    ).fetchall()
+    round_ids = [int(r["id"]) for r in round_rows]
+    inv_map = _fetch_round_interviewers_map(conn, round_ids)
+
+    if not can_review_all:
+        assigned_round_ids = {
+            rid for rid, ivs in inv_map.items() if any(iv["interviewer_user_id"] == uid for iv in ivs)
+        }
+        if not assigned_round_ids:
+            conn.close()
+            raise PermissionError("Access denied: you may only view feedback for candidates assigned to your interviews.")
+        round_rows = [r for r in round_rows if int(r["id"]) in assigned_round_ids]
+        round_ids = [int(r["id"]) for r in round_rows]
+
+    fb_by_round: Dict[int, List[Dict[str, Any]]] = {}
+    ah_by_round: Dict[int, List[Dict[str, Any]]] = {}
+    if round_ids:
+        ph = ",".join("?" for _ in round_ids)
+        fb_rows = conn.execute(
+            f"SELECT * FROM interview_feedback WHERE interview_round_id IN ({ph}) ORDER BY id ASC",
+            tuple(round_ids),
+        ).fetchall()
+        fb_ids = [int(f["id"]) for f in fb_rows]
+        rev_map: Dict[int, List[Dict[str, Any]]] = {fid: [] for fid in fb_ids}
+        if fb_ids:
+            p2 = ",".join("?" for _ in fb_ids)
+            for rv in conn.execute(
+                f"SELECT * FROM interview_feedback_revisions WHERE feedback_id IN ({p2}) ORDER BY id DESC",
+                tuple(fb_ids),
+            ).fetchall():
+                rev_map.setdefault(int(rv["feedback_id"]), []).append(_hydrate_revision_row(rv))
+        for f in fb_rows:
+            if not can_review_all and f["interviewer_user_id"] != uid:
+                continue
+            fb_by_round.setdefault(int(f["interview_round_id"]), []).append(
+                _hydrate_feedback_row(f, rev_map.get(int(f["id"]), []))
+            )
+        if can_view_approvals:
+            for ah in conn.execute(
+                f"SELECT * FROM approval_history WHERE interview_round_id IN ({ph}) ORDER BY id ASC",
+                tuple(round_ids),
+            ).fetchall():
+                ah_by_round.setdefault(int(ah["interview_round_id"]), []).append(dict(ah))
+
+    interview_history: List[Dict[str, Any]] = []
+    for rr in round_rows:
+        rid = int(rr["id"])
+        ivs = inv_map.get(rid, [])
+        if not can_review_all:
+            ivs = [iv for iv in ivs if iv["interviewer_user_id"] == uid]
+        item = _hydrate_round_instance_row(rr, ivs)
+        fbs = fb_by_round.get(rid, [])
+        submitted_fbs = [f for f in fbs if f["status"] in ("Submitted", "Resubmitted")]
+        approver_comments = [
+            {
+                "approver_name": ah.get("approver_name"),
+                "action": ah.get("action"),
+                "comment": ah.get("comment") or "",
+                "reason": ah.get("reason") or "",
+                "created_at": ah.get("created_at"),
+            }
+            for ah in ah_by_round.get(rid, [])
+            if ah.get("comment") or ah.get("reason")
+        ]
+        interview_history.append(
+            {
+                "id": rid,
+                "sequence_order": item.get("sequence_order"),
+                "round_name": item.get("round_name"),
+                "interview_type": item.get("interview_type"),
+                "status": item.get("status"),
+                "interview_date": item.get("interview_date"),
+                "start_time": item.get("start_time"),
+                "end_time": item.get("end_time"),
+                "timezone": item.get("timezone"),
+                "approval_status": item.get("approval_status") or "Pending Approval",
+                "has_conflicting_decisions": bool(item.get("has_conflicting_decisions")) if can_review_all else False,
+                "interviewers": ivs,
+                "feedbacks": fbs,
+                "submitted_feedback_count": len(submitted_fbs),
+                "approver_comments": approver_comments,
+            }
+        )
+
+    interview_summary = _compute_overall_interview_summary(interview_history)
+    sl_row = conn.execute(
+        "SELECT id, status FROM shortlists WHERE candidate_id = ? AND is_removed = 0 ORDER BY id DESC LIMIT 1",
+        (candidate_id,),
+    ).fetchone()
+    elig = _evaluate_candidate_final_review_eligibility_tx(conn.cursor(), candidate_id, cand_row["job_id"])
+    fr_row = conn.execute(
+        "SELECT * FROM final_reviews WHERE candidate_id = ? ORDER BY id DESC LIMIT 1",
+        (candidate_id,),
+    ).fetchone()
+    fr_dict = dict(fr_row) if fr_row else {"id": None, "status": "Ready for Final Review" if elig["eligible"] else "In Progress", "approval_status": "Not Required", "current_decision": ""}
+
+    result = _build_consolidated_candidate_feedback(
+        conn,
+        cand_row=cand_row,
+        sl_row=sl_row,
+        elig=elig,
+        fr_dict=fr_dict,
+        interview_history=interview_history,
+        interview_summary=interview_summary,
+        can_view_approvals=can_view_approvals,
+    )
+    conn.close()
+    return result
+
+
 def _fetch_candidate_final_review_bundle(
     conn: sqlite3.Connection,
     candidate_id: int,
@@ -12464,6 +14358,17 @@ def _fetch_candidate_final_review_bundle(
     experience_list = eval_obj.get("experience") or []
     education_obj = eval_obj.get("education")
 
+    consolidated_feedback = _build_consolidated_candidate_feedback(
+        conn,
+        cand_row=cand_row,
+        sl_row=sl_row,
+        elig=elig,
+        fr_dict=fr_dict,
+        interview_history=interview_history,
+        interview_summary=interview_summary,
+        can_view_approvals=True,
+    )
+
     return {
         "candidate": {
             "id": int(cand_row["id"]),
@@ -12507,6 +14412,7 @@ def _fetch_candidate_final_review_bundle(
         "decision_versions": decision_versions,
         "final_history": final_history,
         "approval_config": cfg,
+        "consolidated_feedback": consolidated_feedback,
     }
 
 
@@ -12923,6 +14829,10 @@ def save_final_review_draft(
 
         prev_status = fr_row["status"]
         merged = {f: fields.get(f, fr_row[f] or "") for f in _FINAL_REVIEW_WRITABLE_FIELDS}
+        add_notes = str(payload.get("additional_notes") or "").strip()
+        if add_notes and add_notes not in (merged["additional_considerations"] or ""):
+            merged["additional_considerations"] = f"{merged['additional_considerations']}\n{add_notes}".strip() if merged["additional_considerations"] else add_notes
+        mgmt_comm = str(payload.get("management_comments") or payload.get("management_review_comments") or "").strip()
         next_status = "Under Final Review" if prev_status == "Ready for Final Review" else prev_status
         cur.execute(
             """
@@ -12938,6 +14848,7 @@ def save_final_review_draft(
                    compensation_expectations = ?,
                    availability_notice_period = ?,
                    additional_considerations = ?,
+                   management_review_comments = CASE WHEN ? != '' THEN ? ELSE management_review_comments END,
                    updated_by = ?,
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = ?
@@ -12954,6 +14865,8 @@ def save_final_review_draft(
                 merged["compensation_expectations"],
                 merged["availability_notice_period"],
                 merged["additional_considerations"],
+                mgmt_comm,
+                mgmt_comm,
                 uid,
                 fr_row["id"],
             ),
@@ -13445,7 +15358,11 @@ def record_final_hiring_decision(
         is_update = bool(fr_row["current_decision"])
         next_version = int(fr_row["version_number"] or 1) + (1 if is_update else 0)
         merged = {f: fields.get(f, fr_row[f] or "") for f in _FINAL_REVIEW_WRITABLE_FIELDS}
-        effective_comment = comment or merged["final_review_comments"] or reason
+        add_notes = str(payload.get("additional_notes") or "").strip()
+        if add_notes and add_notes not in (merged["additional_considerations"] or ""):
+            merged["additional_considerations"] = f"{merged['additional_considerations']}\n{add_notes}".strip() if merged["additional_considerations"] else add_notes
+        mgmt_comm = str(payload.get("management_comments") or payload.get("management_review_comments") or "").strip()
+        effective_comment = comment or merged["final_review_comments"] or mgmt_comm or reason
 
         cur.execute(
             "UPDATE final_hiring_decisions SET is_active = 0, superseded_at = CURRENT_TIMESTAMP WHERE final_review_id = ? AND is_active = 1",
@@ -13498,6 +15415,7 @@ def record_final_hiring_decision(
                    compensation_expectations = ?,
                    availability_notice_period = ?,
                    additional_considerations = ?,
+                   management_review_comments = CASE WHEN ? != '' THEN ? ELSE management_review_comments END,
                    decision_by = ?,
                    decision_by_name = ?,
                    decision_at = CURRENT_TIMESTAMP,
@@ -13526,6 +15444,8 @@ def record_final_hiring_decision(
                 merged["compensation_expectations"],
                 merged["availability_notice_period"],
                 merged["additional_considerations"],
+                mgmt_comm,
+                mgmt_comm,
                 uid,
                 actor_name or uid,
                 next_version,

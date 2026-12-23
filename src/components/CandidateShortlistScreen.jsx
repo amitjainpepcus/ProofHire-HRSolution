@@ -44,6 +44,7 @@ import {
   ResumePreviewModal
 } from './ShortlistModals';
 import { InitiateInterviewModal } from './WorkflowPreviewModal';
+import DraftStatusBanner from './DraftStatusBanner';
 
 export default function CandidateShortlistScreen({
   candidates = [],
@@ -51,7 +52,10 @@ export default function CandidateShortlistScreen({
   onViewCandidate,
   onViewEvaluation,
   onShortlistChanged,
-  onOpenWorkflows
+  onOpenWorkflows,
+  assistantDraft = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null
 }) {
   const [items, setItems] = useState([]);
   const [summary, setSummary] = useState({
@@ -105,6 +109,25 @@ export default function CandidateShortlistScreen({
   useEffect(() => {
     loadShortlists();
   }, [loadShortlists]);
+
+  const lastSlDraftRevRef = React.useRef('');
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data || !items.length) {
+      if (!assistantDraft) lastSlDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastSlDraftRevRef.current !== revKey) {
+      lastSlDraftRevRef.current = revKey;
+      const cid = Number(assistantDraft.data.candidate_id || 0);
+      const match = items.find((it) => Number(it.candidate_id) === cid || Number(it.id) === Number(assistantDraft.data.shortlist_id));
+      if (match) {
+        setEditItem({ ...match, notes: assistantDraft.data.notes || match.notes });
+      } else if (assistantDraft.data.candidate_name) {
+        setSearchQuery(assistantDraft.data.candidate_name);
+      }
+    }
+  }, [assistantDraft, items]);
 
   const jobFilterOptions = useMemo(() => {
     const titles = new Set();
@@ -919,9 +942,22 @@ export default function CandidateShortlistScreen({
         open={Boolean(editItem)}
         shortlistItem={editItem}
         saving={actionBusy}
-        onSave={handleSaveNotes}
+        onSave={async (id, notes) => {
+          await handleSaveNotes(id, notes);
+          if (assistantDraft && onAssistantDraftSaved) onAssistantDraftSaved();
+        }}
         onClose={() => !actionBusy && setEditItem(null)}
       />
+
+      {assistantDraft && assistantDraft.appliedToForm && (
+        <div className="pt-2">
+          <DraftStatusBanner
+            draft={assistantDraft}
+            actionHint="Candidate Shortlist note draft applied. Save notes or status manually."
+            onDiscard={onDiscardAssistantDraft}
+          />
+        </div>
+      )}
 
       <RemoveShortlistModal
         open={Boolean(removeItem)}

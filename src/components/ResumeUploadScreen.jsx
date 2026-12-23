@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import JobTitleAutocomplete from './JobTitleAutocomplete';
+import DraftStatusBanner from './DraftStatusBanner';
 import { uploadResumes } from '../services/api';
 import { composeJobDescriptionText } from '../utils/jobFormat';
 
@@ -29,7 +30,9 @@ export default function ResumeUploadScreen({
   uploadedFiles,
   setUploadedFiles,
   backendOnline = true,
-  onRetryConnection
+  onRetryConnection,
+  assistantDraft = null,
+  onDiscardAssistantDraft = null
 }) {
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -200,6 +203,13 @@ export default function ResumeUploadScreen({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      {assistantDraft && assistantDraft.appliedToForm && (
+        <DraftStatusBanner
+          draft={assistantDraft}
+          actionHint="Job Title and Description are populated for Resume Screening. Select PDF/DOCX resumes and manually click Analyze."
+          onDiscard={onDiscardAssistantDraft}
+        />
+      )}
       {!backendOnline && (
         <div className="p-3.5 px-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">

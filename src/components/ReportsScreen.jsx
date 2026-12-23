@@ -3,6 +3,7 @@ import toast from 'react-hot-toast';
 import { Download, FileSpreadsheet, ShieldCheck } from 'lucide-react';
 import { downloadReportCsv, getExecutiveDashboard, getCandidates } from '../services/api';
 import { hasPermission } from '../utils/permissions';
+import DraftStatusBanner from './DraftStatusBanner';
 
 const REPORT_DEFS = [
   {
@@ -49,7 +50,11 @@ const REPORT_DEFS = [
   }
 ];
 
-export default function ReportsScreen({ currentUser = null }) {
+export default function ReportsScreen({
+  currentUser = null,
+  assistantDraft = null,
+  onDiscardAssistantDraft = null
+}) {
   const canExportAudit = hasPermission(currentUser, 'view_audit_logs');
   const [jobs, setJobs] = useState([]);
   const [candidates, setCandidates] = useState([]);
@@ -71,6 +76,18 @@ export default function ReportsScreen({ currentUser = null }) {
     });
   }, []);
 
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) return;
+    const d = assistantDraft.data;
+    setFilters((prev) => ({
+      ...prev,
+      job_master_id: d.job_master_id ? String(d.job_master_id) : prev.job_master_id,
+      candidate_id: d.candidate_id ? String(d.candidate_id) : prev.candidate_id,
+      start_date: d.start_date || prev.start_date,
+      end_date: d.end_date || prev.end_date
+    }));
+  }, [assistantDraft]);
+
   const handleExport = async (rep) => {
     if (rep.needsCandidate && !filters.candidate_id) {
       toast.error('Please select a candidate for Candidate Timeline export.');
@@ -91,6 +108,23 @@ export default function ReportsScreen({ currentUser = null }) {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-6">
+      {assistantDraft && assistantDraft.appliedToForm && assistantDraft.data && (
+        <div className="space-y-3">
+          <DraftStatusBanner
+            draft={assistantDraft}
+            actionHint="Live recruitment report preview generated from authorized ProofHire data. Use Export CSV below to download."
+            onDiscard={onDiscardAssistantDraft}
+          />
+          {assistantDraft.data.kpis && Object.keys(assistantDraft.data.kpis).length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white rounded-2xl border border-slate-200 p-4 text-xs">
+              <div><span className="text-slate-500">Total Candidates</span><div className="text-lg font-bold text-slate-900">{assistantDraft.data.kpis.total_candidates ?? 0}</div></div>
+              <div><span className="text-slate-500">Shortlisted</span><div className="text-lg font-bold text-slate-900">{assistantDraft.data.kpis.shortlisted ?? 0}</div></div>
+              <div><span className="text-slate-500">Scheduled Interviews</span><div className="text-lg font-bold text-slate-900">{assistantDraft.data.kpis.scheduled_interviews ?? 0}</div></div>
+              <div><span className="text-slate-500">Selected</span><div className="text-lg font-bold text-emerald-700">{assistantDraft.data.kpis.selected ?? 0}</div></div>
+            </div>
+          )}
+        </div>
+      )}
       <div className="p-3.5 px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 text-xs flex items-center gap-2">
         <ShieldCheck className="w-4 h-4 text-blue-600 flex-shrink-0" />
         <span>

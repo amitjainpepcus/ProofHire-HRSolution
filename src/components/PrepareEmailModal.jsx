@@ -2,12 +2,16 @@ import React, { useState, useEffect, useCallback } from 'react';
 import toast from 'react-hot-toast';
 import { X, Mail, Eye, Save, Sparkles, AlertCircle } from 'lucide-react';
 import { getEmailTemplates, previewEmailTemplate, composeEmail } from '../services/api';
+import DraftStatusBanner from './DraftStatusBanner';
 
 export default function PrepareEmailModal({
   open,
   candidate = null,
   round = null,
   defaultTemplateKey = 'internal_hr_notification',
+  assistantDraft = null,
+  onDraftChange = null,
+  onDiscardDraft = null,
   onClose,
   onSuccess = null
 }) {
@@ -21,8 +25,32 @@ export default function PrepareEmailModal({
   const [busy, setBusy] = useState(false);
   const [loadingTpl, setLoadingTpl] = useState(false);
 
-  const candId = candidate?.dbId || candidate?.id || candidate?.candidate_id || round?.candidate_id || null;
-  const roundId = round?.id || round?.round_id || null;
+  const candId =
+    candidate?.dbId ||
+    candidate?.id ||
+    candidate?.candidate_id ||
+    round?.candidate_id ||
+    (assistantDraft?.appliedToForm ? assistantDraft?.data?.candidate_id : null) ||
+    null;
+  const roundId =
+    round?.id ||
+    round?.round_id ||
+    (assistantDraft?.appliedToForm ? assistantDraft?.data?.interview_round_id : null) ||
+    null;
+
+  const emitEmailDraftSync = (next) => {
+    if (onDraftChange && assistantDraft && assistantDraft.appliedToForm) {
+      onDraftChange({
+        recipient_email: next.recipient_email ?? recipientEmail,
+        recipient_name: next.recipient_name ?? recipientName,
+        subject: next.subject ?? subject,
+        body_text: next.body_text ?? bodyText,
+        template_key: next.template_key ?? selectedKey,
+        candidate_id: candId,
+        interview_round_id: roundId
+      });
+    }
+  };
 
   const applyTemplatePreview = useCallback(
     async (tplList, tplKey) => {
@@ -37,17 +65,39 @@ export default function PrepareEmailModal({
         });
         setSubject(res.subject || tpl.subject_template);
         setBodyText(res.body_text || tpl.body_template);
+        emitEmailDraftSync({
+          template_key: tplKey,
+          subject: res.subject || tpl.subject_template,
+          body_text: res.body_text || tpl.body_template
+        });
       } catch (e) {
         setSubject(tpl.subject_template || '');
         setBodyText(tpl.body_template || '');
+        emitEmailDraftSync({
+          template_key: tplKey,
+          subject: tpl.subject_template || '',
+          body_text: tpl.body_template || ''
+        });
       }
     },
-    [candId, roundId]
+    [candId, roundId] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   useEffect(() => {
     if (!open) return;
     setPreviewMode(false);
+    if (assistantDraft && assistantDraft.appliedToForm && assistantDraft.data) {
+      const d = assistantDraft.data;
+      setRecipientEmail(d.recipient_email || '');
+      setRecipientName(d.recipient_name || '');
+      setSubject(d.subject || '');
+      setBodyText(d.body_text || '');
+      setSelectedKey(d.template_key || defaultTemplateKey || 'internal_hr_notification');
+      getEmailTemplates(false)
+        .then((res) => setTemplates(res.templates || []))
+        .catch(() => { });
+      return;
+    }
     setRecipientEmail(candidate?.email || candidate?.candidate_email || round?.candidate_email || '');
     setRecipientName(candidate?.name || candidate?.candidate_name || round?.candidate_name || '');
     setSelectedKey(defaultTemplateKey || 'internal_hr_notification');
@@ -63,9 +113,9 @@ export default function PrepareEmailModal({
         setSelectedKey(preferred);
         return applyTemplatePreview(list, preferred);
       })
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => setLoadingTpl(false));
-  }, [open, candidate, round, defaultTemplateKey, applyTemplatePreview]);
+  }, [open, candidate, round, defaultTemplateKey, applyTemplatePreview, assistantDraft?.draftId, assistantDraft?.assistantRevision, assistantDraft?.appliedToForm]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!open) return null;
 
@@ -146,6 +196,13 @@ export default function PrepareEmailModal({
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
+          {assistantDraft && assistantDraft.appliedToForm && (
+            <DraftStatusBanner
+              draft={assistantDraft}
+              actionHint="Review recipient, subject, and body before clicking Save as Draft or Generate Simulated Email."
+              onDiscard={onDiscardDraft}
+            />
+          )}
           <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
             <span>
@@ -176,9 +233,14 @@ export default function PrepareEmailModal({
                 Recipient Email *
               </label>
               <input
+                aria-label="Recipient Email"
                 type="email"
                 value={recipientEmail}
-                onChange={(e) => setRecipientEmail(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setRecipientEmail(v);
+                  emitEmailDraftSync({ recipient_email: v });
+                }}
                 placeholder="candidate@example.com"
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
               />
@@ -212,18 +274,28 @@ export default function PrepareEmailModal({
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Subject *</label>
                 <input
+                  aria-label="Email Subject"
                   type="text"
                   value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setSubject(v);
+                    emitEmailDraftSync({ subject: v });
+                  }}
                   className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Body *</label>
                 <textarea
+                  aria-label="Email Body"
                   rows={7}
                   value={bodyText}
-                  onChange={(e) => setBodyText(e.target.value)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setBodyText(v);
+                    emitEmailDraftSync({ body_text: v });
+                  }}
                   className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 font-sans"
                 />
               </div>

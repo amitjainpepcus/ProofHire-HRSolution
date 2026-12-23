@@ -15,6 +15,8 @@ export function emptyJobMasterForm() {
   return {
     job_title: '',
     department: '',
+    employment_type: '',
+    location: '',
     min_experience: '',
     max_experience: '',
     job_overview: '',
@@ -34,6 +36,8 @@ export function jobMasterToForm(job) {
   return {
     job_title: job.job_title || '',
     department: job.department || '',
+    employment_type: job.employment_type || '',
+    location: job.location || '',
     min_experience:
       job.min_experience !== null && job.min_experience !== undefined
         ? String(job.min_experience)
@@ -63,6 +67,8 @@ export function formToJobMasterPayload(form) {
   return {
     job_title: (form.job_title || '').trim(),
     department: (form.department || '').trim(),
+    employment_type: (form.employment_type || '').trim(),
+    location: (form.location || '').trim(),
     min_experience: parseNum(form.min_experience),
     max_experience: parseNum(form.max_experience),
     job_overview: (form.job_overview || '').trim(),
@@ -120,6 +126,12 @@ export function composeJobDescriptionText(job) {
   }
   if (job.department) {
     sections.push(`Department: ${job.department}`);
+  }
+  if (job.employment_type) {
+    sections.push(`Employment Type: ${job.employment_type}`);
+  }
+  if (job.location) {
+    sections.push(`Location: ${job.location}`);
   }
   if (job.additional_requirements) {
     sections.push(`Additional Requirements:\n${job.additional_requirements}`);

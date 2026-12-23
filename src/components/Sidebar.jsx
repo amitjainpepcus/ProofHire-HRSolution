@@ -20,6 +20,7 @@ import {
   BarChart3,
   FileSpreadsheet,
   ShieldAlert,
+  Shield,
   X
 } from 'lucide-react';
 import { hasPermission } from '../utils/permissions';
@@ -68,16 +69,22 @@ export default function Sidebar({
     hasPermission(currentUser, 'manage_users');
   const canAccessAssistant =
     canManageCandidates ||
+    canManageJobs ||
     canViewAssigned ||
     canReviewFeedback ||
+    hasPermission(currentUser, 'approve_candidates') ||
     hasPermission(currentUser, 'approve_final_hiring') ||
     hasPermission(currentUser, 'finalize_hiring') ||
     canManageWorkflows ||
-    hasPermission(currentUser, 'manage_users');
+    hasPermission(currentUser, 'manage_users') ||
+    hasPermission(currentUser, 'view_reports');
   const canViewCandidates = canManageCandidates || canViewAssigned;
   const canManageEmail = hasPermission(currentUser, 'manage_email_templates');
   const canManageSettings = hasPermission(currentUser, 'manage_settings');
   const canManageUsers = hasPermission(currentUser, 'manage_users');
+  const canManageRoleMaster =
+    (currentUser?.role || '').toLowerCase() === 'super_admin' &&
+    hasPermission(currentUser, 'manage_permissions');
   const canViewAnalytics =
     hasPermission(currentUser, 'view_reports') ||
     canManageCandidates ||
@@ -202,6 +209,12 @@ export default function Sidebar({
       id: 'audit-logs',
       label: 'Audit Logs',
       icon: ShieldAlert,
+      badge: null
+    },
+    canManageRoleMaster && {
+      id: 'role-master',
+      label: 'User Role Master',
+      icon: Shield,
       badge: null
     },
     canManageUsers && {

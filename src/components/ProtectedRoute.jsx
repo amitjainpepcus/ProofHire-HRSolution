@@ -45,11 +45,13 @@ export function ProtectedRoute({
   children,
   requiredPermission = null,
   requiredPermissions = null,
+  requiredRole = null,
   fallbackPath = '/'
 }) {
   const {
     isAuthenticated,
     loading,
+    profileUser,
     accountDeactivated,
     deactivationError,
     signOut,
@@ -68,6 +70,10 @@ export function ProtectedRoute({
 
   if (accountDeactivated) {
     return <DeactivatedAccountScreen message={deactivationError} onLogout={signOut} />;
+  }
+
+  if (requiredRole && (profileUser?.role || '').toLowerCase() !== requiredRole.toLowerCase()) {
+    return <Navigate to={fallbackPath} replace />;
   }
 
   if (requiredPermission && !hasPermission(requiredPermission)) {

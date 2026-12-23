@@ -12,11 +12,15 @@ import {
   X,
   Lock,
   ExternalLink,
-  Mail
+  Mail,
+  Plus,
+  AlertCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
   getInterviewAssignments,
+  getInterviewAssignmentOptions,
+  createAndScheduleInterviewAssignment,
   getAvailableInterviewers,
   getInterviewRoundDetail,
   assignRoundInterviewers,
@@ -38,10 +42,20 @@ import {
 } from './InterviewSchedulingModals';
 import { ResumePreviewModal } from './ShortlistModals';
 import PrepareEmailModal from './PrepareEmailModal';
+import DraftStatusBanner from './DraftStatusBanner';
 
 export default function InterviewAssignmentsScreen({
+  jobMasters = [],
+  initialJobMasterId = null,
+  initialJobTitle = '',
+  onClearInitialIntent,
+  onNavigateScreen,
   onViewCandidate,
-  onActivityChanged
+  onActivityChanged,
+  assistantDraft = null,
+  onAssistantDraftChange = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null
 }) {
   const [processes, setProcesses] = useState([]);
   const [emailRoundTarget, setEmailRoundTarget] = useState(null);
@@ -78,8 +92,89 @@ export default function InterviewAssignmentsScreen({
   const [resumeTarget, setResumeTarget] = useState(null);
   const [actionBusy, setActionBusy] = useState(false);
 
+  // Manual Interview Assignment & Schedule Creator (Section 6)
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [creatorLoading, setCreatorLoading] = useState(false);
+  const [creatorSaving, setCreatorSaving] = useState(false);
+  const [optionsData, setOptionsData] = useState({
+    jobs: [],
+    selected_job: null,
+    candidates: [],
+    workflows: [],
+    interviewers: [],
+    missing: []
+  });
+  const [creatorForm, setCreatorForm] = useState({
+    job_master_id: '',
+    candidate_id: '',
+    workflow_id: '',
+    sequence_order: '',
+    interviewer_user_id: '',
+    interview_date: '',
+    start_time: '10:00',
+    interview_mode: 'Online',
+    meeting_location: ''
+  });
+
   const onActivityChangedRef = useRef(onActivityChanged);
   onActivityChangedRef.current = onActivityChanged;
+  const onClearInitialIntentRef = useRef(onClearInitialIntent);
+  onClearInitialIntentRef.current = onClearInitialIntent;
+  const lastAssignDraftRevRef = useRef('');
+
+  const syncAssignmentDraft = (nextForm) => {
+    if (onAssistantDraftChange && assistantDraft && assistantDraft.appliedToForm) {
+      onAssistantDraftChange({
+        ...assistantDraft.data,
+        job_master_id: nextForm.job_master_id,
+        candidate_id: nextForm.candidate_id,
+        workflow_id: nextForm.workflow_id,
+        sequence_order: nextForm.sequence_order,
+        interviewer_user_ids: nextForm.interviewer_user_id ? [nextForm.interviewer_user_id] : [],
+        interview_date: nextForm.interview_date,
+        start_time: nextForm.start_time,
+        interview_mode: nextForm.interview_mode,
+        meeting_location: nextForm.meeting_location
+      });
+    }
+  };
+
+  const loadAssignmentOptions = useCallback(async (jmId = null, { preserveEmptySelections = false } = {}) => {
+    setCreatorLoading(true);
+    try {
+      const res = await getInterviewAssignmentOptions(jmId || null);
+      setOptionsData(res);
+      const activeWf = (res.workflows || []).find((w) => w.status === 'active') || null;
+      const firstRound = activeWf?.rounds?.[0] || null;
+      setCreatorForm((prev) => ({
+        ...prev,
+        job_master_id: jmId ? String(jmId) : prev.job_master_id,
+        candidate_id: preserveEmptySelections
+          ? (res.candidates?.some((c) => String(c.id) === String(prev.candidate_id)) ? prev.candidate_id : '')
+          : (res.candidates?.some((c) => String(c.id) === String(prev.candidate_id))
+            ? prev.candidate_id
+            : String(res.candidates?.[0]?.id || '')),
+        workflow_id: preserveEmptySelections
+          ? (prev.workflow_id || (activeWf ? String(activeWf.id) : ''))
+          : (activeWf ? String(activeWf.id) : ''),
+        sequence_order: preserveEmptySelections
+          ? (prev.sequence_order || (firstRound ? String(firstRound.sequence_order) : ''))
+          : (firstRound ? String(firstRound.sequence_order) : ''),
+        interviewer_user_id: preserveEmptySelections
+          ? (res.interviewers?.some((iv) => iv.user_id === prev.interviewer_user_id) ? prev.interviewer_user_id : '')
+          : (res.interviewers?.some((iv) => iv.user_id === prev.interviewer_user_id)
+            ? prev.interviewer_user_id
+            : String(res.interviewers?.[0]?.user_id || ''))
+      }));
+    } catch (err) {
+      setOptionsData((prev) => ({
+        ...prev,
+        missing: [err?.message || 'Could not load job assignment options.']
+      }));
+    } finally {
+      setCreatorLoading(false);
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -105,6 +200,65 @@ export default function InterviewAssignmentsScreen({
     loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) {
+      if (!assistantDraft) lastAssignDraftRevRef.current = '';
+      return;
+    }
+    const revKey = `${assistantDraft.draftId}:${assistantDraft.assistantRevision || 0}`;
+    if (lastAssignDraftRevRef.current !== revKey) {
+      lastAssignDraftRevRef.current = revKey;
+      const d = assistantDraft.data;
+      const normMode =
+        String(d.interview_mode || '').toLowerCase() === 'in-person'
+          ? 'In-person'
+          : String(d.interview_mode || '').toLowerCase() === 'phone' || String(d.interview_mode || '').toLowerCase() === 'telephone'
+            ? 'Telephone'
+            : 'Online';
+      setCreatorOpen(true);
+      if (d.job_title) setJobFilter(d.job_title);
+      setCreatorForm((prev) => ({
+        ...prev,
+        job_master_id: d.job_master_id ? String(d.job_master_id) : prev.job_master_id,
+        candidate_id: d.candidate_id ? String(d.candidate_id) : prev.candidate_id,
+        workflow_id: d.workflow_id ? String(d.workflow_id) : prev.workflow_id,
+        sequence_order: d.sequence_order ? String(d.sequence_order) : prev.sequence_order,
+        interviewer_user_id: d.interviewer_user_ids?.[0] || prev.interviewer_user_id,
+        interview_date: d.interview_date ?? prev.interview_date,
+        start_time: d.start_time || prev.start_time,
+        interview_mode: normMode,
+        meeting_location: d.meeting_location ?? prev.meeting_location
+      }));
+      loadAssignmentOptions(d.job_master_id ? Number(d.job_master_id) : null, { preserveEmptySelections: true }).then(() => {
+        setCreatorForm((prev) => ({
+          ...prev,
+          job_master_id: d.job_master_id ? String(d.job_master_id) : prev.job_master_id,
+          candidate_id: d.candidate_id ? String(d.candidate_id) : prev.candidate_id,
+          workflow_id: d.workflow_id ? String(d.workflow_id) : prev.workflow_id,
+          sequence_order: d.sequence_order ? String(d.sequence_order) : prev.sequence_order,
+          interviewer_user_id: d.interviewer_user_ids?.[0] || prev.interviewer_user_id,
+          interview_date: d.interview_date ?? prev.interview_date,
+          start_time: d.start_time || prev.start_time,
+          interview_mode: normMode,
+          meeting_location: d.meeting_location ?? prev.meeting_location
+        }));
+      });
+    }
+  }, [assistantDraft, loadAssignmentOptions]);
+
+  useEffect(() => {
+    if (!initialJobMasterId && !initialJobTitle) return;
+    const matchedMaster = (jobMasters || []).find((j) => Number(j.id) === Number(initialJobMasterId));
+    const resolvedTitle = initialJobTitle || matchedMaster?.job_title || '';
+    if (resolvedTitle) {
+      setJobFilter(resolvedTitle);
+    }
+    if (initialJobMasterId) {
+      loadAssignmentOptions(initialJobMasterId);
+    }
+    if (onClearInitialIntentRef.current) onClearInitialIntentRef.current();
+  }, [initialJobMasterId, initialJobTitle, jobMasters, loadAssignmentOptions]);
+
   const filteredProcesses = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const hasFilter =
@@ -122,31 +276,31 @@ export default function InterviewAssignmentsScreen({
         const matchedRounds = !hasFilter
           ? rounds
           : rounds.filter((r) => {
-              if (q) {
-                const hay = [
-                  proc.candidate_name,
-                  proc.candidate_email,
-                  proc.job_title,
-                  r.round_name
-                ]
-                  .filter(Boolean)
-                  .join(' ')
-                  .toLowerCase();
-                if (!hay.includes(q)) return false;
-              }
-              if (jobFilter !== 'all' && (r.job_title || '') !== jobFilter) return false;
-              if (roundFilter !== 'all' && (r.round_name || '') !== roundFilter) return false;
-              if (interviewerFilter !== 'all') {
-                const assigned = (r.interviewers || []).some(
-                  (iv) => iv.interviewer_user_id === interviewerFilter
-                );
-                if (!assigned) return false;
-              }
-              if (statusFilter !== 'all' && r.status !== statusFilter) return false;
-              if (startDate && (!r.interview_date || r.interview_date < startDate)) return false;
-              if (endDate && (!r.interview_date || r.interview_date > endDate)) return false;
-              return true;
-            });
+            if (q) {
+              const hay = [
+                proc.candidate_name,
+                proc.candidate_email,
+                proc.job_title,
+                r.round_name
+              ]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            if (jobFilter !== 'all' && (r.job_title || '') !== jobFilter) return false;
+            if (roundFilter !== 'all' && (r.round_name || '') !== roundFilter) return false;
+            if (interviewerFilter !== 'all') {
+              const assigned = (r.interviewers || []).some(
+                (iv) => iv.interviewer_user_id === interviewerFilter
+              );
+              if (!assigned) return false;
+            }
+            if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+            if (startDate && (!r.interview_date || r.interview_date < startDate)) return false;
+            if (endDate && (!r.interview_date || r.interview_date > endDate)) return false;
+            return true;
+          });
         return { ...proc, visibleRounds: matchedRounds };
       })
       .filter((proc) => !hasFilter || proc.visibleRounds.length > 0);
@@ -169,6 +323,65 @@ export default function InterviewAssignmentsScreen({
     statusFilter !== 'all' ||
     Boolean(startDate) ||
     Boolean(endDate);
+
+  const availableJobFilterTitles = useMemo(() => {
+    const base = Array.isArray(filterOptions.job_titles) ? [...filterOptions.job_titles] : [];
+    (jobMasters || []).forEach((jm) => {
+      if (jm?.job_title && !base.includes(jm.job_title)) base.push(jm.job_title);
+    });
+    if (jobFilter && jobFilter !== 'all' && !base.includes(jobFilter)) {
+      base.push(jobFilter);
+    }
+    return base.sort((a, b) => a.localeCompare(b));
+  }, [filterOptions.job_titles, jobMasters, jobFilter]);
+
+  const handleOpenCreator = () => {
+    const matchedJob =
+      (jobMasters || []).find((j) => j.job_title === jobFilter) ||
+      (initialJobMasterId ? (jobMasters || []).find((j) => Number(j.id) === Number(initialJobMasterId)) : null) ||
+      (jobMasters || []).find((j) => j.status === 'active') ||
+      null;
+    setCreatorOpen(true);
+    loadAssignmentOptions(matchedJob?.id || null);
+  };
+
+  const handleCreateDirectAssignment = async (e) => {
+    e.preventDefault();
+    if (!creatorForm.job_master_id || !creatorForm.candidate_id || !creatorForm.workflow_id || !creatorForm.sequence_order) {
+      toast.error('Please select Job, Candidate, Workflow, and Round.');
+      return;
+    }
+    if (!creatorForm.interviewer_user_id) {
+      toast.error('Please assign an authorized interviewer.');
+      return;
+    }
+    if (!creatorForm.interview_date || !creatorForm.start_time || !creatorForm.meeting_location.trim()) {
+      toast.error('Please specify interview date, time, and meeting location/link.');
+      return;
+    }
+    setCreatorSaving(true);
+    try {
+      await createAndScheduleInterviewAssignment({
+        job_master_id: Number(creatorForm.job_master_id),
+        candidate_id: Number(creatorForm.candidate_id),
+        workflow_id: Number(creatorForm.workflow_id),
+        sequence_order: Number(creatorForm.sequence_order),
+        interviewer_user_ids: [creatorForm.interviewer_user_id],
+        interview_date: creatorForm.interview_date,
+        start_time: creatorForm.start_time,
+        interview_mode: creatorForm.interview_mode,
+        meeting_location: creatorForm.meeting_location.trim()
+      });
+      toast.success('Interview Assignment – Scheduled and saved.');
+      setCreatorOpen(false);
+      if (assistantDraft && onAssistantDraftSaved) onAssistantDraftSaved();
+      await loadData();
+    } catch (err) {
+      toast.error(err?.message || 'Failed to save interview assignment.');
+    } finally {
+      setCreatorSaving(false);
+    }
+  };
 
   const clearFilters = () => {
     setSearchQuery('');
@@ -248,6 +461,300 @@ export default function InterviewAssignmentsScreen({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">Interview Assignments &amp; Scheduling</h2>
+          <p className="text-xs text-slate-500">
+            Persisted candidate interview processes, assigned interviewers, and schedules.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => (creatorOpen ? setCreatorOpen(false) : handleOpenCreator())}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 shadow-xs"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          {creatorOpen ? 'Close Assignment Form' : 'Assign & Schedule Interview'}
+        </button>
+      </div>
+
+      {creatorOpen && (
+        <form
+          onSubmit={handleCreateDirectAssignment}
+          className="bg-white rounded-2xl border border-blue-200 shadow-xs p-5 space-y-4 text-xs"
+          aria-label="Create Interview Assignment Form"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Assign Interviewer &amp; Schedule Round</h3>
+              <p className="text-[11px] text-slate-500">
+                Select a saved Job, Candidate, saved Workflow Round, Interviewer, and Schedule.
+              </p>
+            </div>
+            {creatorLoading && <Loader2 className="w-4 h-4 animate-spin text-blue-600" />}
+          </div>
+
+          {assistantDraft && assistantDraft.appliedToForm && (
+            <DraftStatusBanner
+              draft={assistantDraft}
+              actionHint="Verify candidate, workflow round, interviewer, date/time, and location before saving."
+              onDiscard={() => {
+                lastAssignDraftRevRef.current = '';
+                if (onDiscardAssistantDraft) onDiscardAssistantDraft();
+                setCreatorOpen(false);
+              }}
+            />
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="assign-create-job" className="block font-semibold text-slate-700 mb-1">
+                1. Saved Job Master *
+              </label>
+              <select
+                id="assign-create-job"
+                value={creatorForm.job_master_id}
+                onChange={(e) => loadAssignmentOptions(e.target.value ? Number(e.target.value) : null)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="">Select a saved job...</option>
+                {(optionsData.jobs?.length ? optionsData.jobs : jobMasters).map((jm) => (
+                  <option key={jm.id} value={jm.id}>
+                    {jm.job_title} {jm.department ? `(${jm.department})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-cand" className="block font-semibold text-slate-700 mb-1">
+                2. Candidate Associated with Job *
+              </label>
+              <select
+                id="assign-create-cand"
+                value={creatorForm.candidate_id}
+                onChange={(e) => {
+                  const next = { ...creatorForm, candidate_id: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                disabled={!(optionsData.candidates || []).length}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white disabled:bg-slate-50"
+              >
+                <option value="">
+                  {(optionsData.candidates || []).length ? 'Select candidate...' : 'No candidates for this job'}
+                </option>
+                {(optionsData.candidates || []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} {c.shortlist_status ? `(${c.shortlist_status})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-wf" className="block font-semibold text-slate-700 mb-1">
+                3. Saved Active Workflow *
+              </label>
+              <select
+                id="assign-create-wf"
+                value={creatorForm.workflow_id}
+                onChange={(e) => {
+                  const wfId = e.target.value;
+                  const wfObj = (optionsData.workflows || []).find((w) => String(w.id) === String(wfId));
+                  const next = {
+                    ...creatorForm,
+                    workflow_id: wfId,
+                    sequence_order: wfObj?.rounds?.[0] ? String(wfObj.rounds[0].sequence_order) : ''
+                  };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                disabled={!(optionsData.workflows || []).some((w) => w.status === 'active')}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white disabled:bg-slate-50"
+              >
+                <option value="">
+                  {(optionsData.workflows || []).some((w) => w.status === 'active')
+                    ? 'Select workflow...'
+                    : 'No active saved workflow'}
+                </option>
+                {(optionsData.workflows || [])
+                  .filter((w) => w.status === 'active')
+                  .map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.rounds?.length || w.round_count || 0} rounds)
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
+          {(optionsData.missing || []).length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 space-y-1.5">
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-amber-600" />
+                Missing prerequisites for this job:
+              </div>
+              <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                {optionsData.missing.map((msg, idx) => (
+                  <li key={idx}>{msg}</li>
+                ))}
+              </ul>
+              {onNavigateScreen && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onNavigateScreen('upload')}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Open Resume Screening
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateScreen('workflows')}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Open Interview Workflow
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+            <div>
+              <label htmlFor="assign-create-round" className="block font-semibold text-slate-700 mb-1">
+                4. Workflow Round *
+              </label>
+              <select
+                id="assign-create-round"
+                value={creatorForm.sequence_order}
+                onChange={(e) => {
+                  const next = { ...creatorForm, sequence_order: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="">Select round...</option>
+                {(
+                  (optionsData.workflows || []).find((w) => String(w.id) === String(creatorForm.workflow_id))
+                    ?.rounds || []
+                ).map((rd) => (
+                  <option key={rd.sequence_order} value={rd.sequence_order}>
+                    Round {rd.sequence_order}: {rd.round_name} ({rd.duration_minutes} min)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-iv" className="block font-semibold text-slate-700 mb-1">
+                5. Authorized Interviewer *
+              </label>
+              <select
+                id="assign-create-iv"
+                value={creatorForm.interviewer_user_id}
+                onChange={(e) => {
+                  const next = { ...creatorForm, interviewer_user_id: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="">Select interviewer...</option>
+                {(optionsData.interviewers || []).map((iv) => (
+                  <option key={iv.user_id} value={iv.user_id}>
+                    {iv.full_name} ({iv.role})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-date" className="block font-semibold text-slate-700 mb-1">
+                6. Interview Date *
+              </label>
+              <input
+                id="assign-create-date"
+                type="date"
+                value={creatorForm.interview_date}
+                onChange={(e) => {
+                  const next = { ...creatorForm, interview_date: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-time" className="block font-semibold text-slate-700 mb-1">
+                Start Time *
+              </label>
+              <input
+                id="assign-create-time"
+                type="time"
+                value={creatorForm.start_time}
+                onChange={(e) => {
+                  const next = { ...creatorForm, start_time: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="assign-create-mode" className="block font-semibold text-slate-700 mb-1">
+                Mode *
+              </label>
+              <select
+                id="assign-create-mode"
+                value={creatorForm.interview_mode}
+                onChange={(e) => {
+                  const next = { ...creatorForm, interview_mode: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="Online">Online</option>
+                <option value="In-person">In-person</option>
+                <option value="Telephone">Telephone</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div className="flex-1">
+              <label htmlFor="assign-create-loc" className="block font-semibold text-slate-700 mb-1">
+                Meeting Link / Room / Phone *
+              </label>
+              <input
+                id="assign-create-loc"
+                type="text"
+                value={creatorForm.meeting_location}
+                onChange={(e) => {
+                  const next = { ...creatorForm, meeting_location: e.target.value };
+                  setCreatorForm(next);
+                  syncAssignmentDraft(next);
+                }}
+                placeholder="e.g. https://meet.example.com/hr-round or Conference Room B"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={creatorSaving || (optionsData.missing || []).length > 0}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700 disabled:opacity-50"
+            >
+              {creatorSaving ? 'Saving Assignment...' : 'Save Assignment'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         {summaryCards.map((c) => {
@@ -257,9 +764,8 @@ export default function InterviewAssignmentsScreen({
               key={c.label}
               type="button"
               onClick={() => setStatusFilter(c.filter)}
-              className={`text-left bg-white rounded-xl border p-4 shadow-xs transition-all ${
-                active ? 'ring-2 ring-blue-500/30 border-blue-500' : `${c.accent} hover:border-slate-300`
-              }`}
+              className={`text-left bg-white rounded-xl border p-4 shadow-xs transition-all ${active ? 'ring-2 ring-blue-500/30 border-blue-500' : `${c.accent} hover:border-slate-300`
+                }`}
             >
               <div className="text-[11px] font-medium text-slate-500">{c.label}</div>
               <div className="text-xl font-bold text-slate-900 mt-1">{c.value}</div>
@@ -290,7 +796,7 @@ export default function InterviewAssignmentsScreen({
               className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-white"
             >
               <option value="all">All Job Titles</option>
-              {(filterOptions.job_titles || []).map((jt) => (
+              {(availableJobFilterTitles || []).map((jt) => (
                 <option key={jt} value={jt}>
                   {jt}
                 </option>
@@ -408,18 +914,32 @@ export default function InterviewAssignmentsScreen({
           Loading interview assignments &amp; schedules...
         </div>
       ) : filteredProcesses.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2.5">
+        <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 mx-auto flex items-center justify-center">
             <CalendarClock className="w-6 h-6" />
           </div>
           <h3 className="text-sm font-semibold text-slate-900">
-            {processes.length === 0
-              ? 'No interview processes initiated yet'
-              : 'No interview rounds match your filters'}
+            {jobFilter !== 'all'
+              ? `No interview assignments found for ${jobFilter}`
+              : processes.length === 0
+                ? 'No interview processes initiated yet'
+                : 'No interview rounds match your filters'}
           </h3>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Initiate an interview process from Candidate Shortlist to assign interviewers and schedule each configured round.
+            {jobFilter !== 'all'
+              ? 'No interview assignments found for this job. Please select a candidate, assign an interviewer and schedule an interview.'
+              : 'Select a saved job, candidate, and workflow round using Assign & Schedule Interview, or initiate from Candidate Shortlist.'}
           </p>
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={handleOpenCreator}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 shadow-xs"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Assign &amp; Schedule Interview
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -477,6 +997,11 @@ export default function InterviewAssignmentsScreen({
                           <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${statusBadge.className}`}>
                             {statusBadge.label}
                           </span>
+                          {(round.status === 'Scheduled' || round.status === 'Rescheduled') && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                              Interview Assignment – Scheduled
+                            </span>
+                          )}
                           {round.allow_multiple_interviewers && (
                             <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-medium">
                               Panel Allowed

@@ -21,15 +21,30 @@ import {
   Phone,
   Building2,
   Award,
-  ClipboardCheck
+  ClipboardCheck,
+  ArrowUp,
+  ArrowDown,
+  Trash2,
+  Plus,
+  MessageSquare,
+  Wand2,
+  ArrowRightCircle,
+  HelpCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
+  askHiringAssistant,
   downloadCandidateResume,
   saveRoundPreparationNote,
   startInterviewRound,
   updateRoundLifecycle
 } from '../services/api';
+import {
+  DRAFT_MODULES,
+  normalizeConductNotesObj,
+  normalizeConductQuestionItem,
+  serializeActiveDraftForAssistant
+} from '../utils/assistantDrafts';
 import {
   getRoundStatusBadge,
   formatHistoryActionLabel,
@@ -40,6 +55,7 @@ import {
 } from '../utils/scheduling';
 import ConfirmModal from './ConfirmModal';
 import InterviewFeedbackModal from './InterviewFeedbackModal';
+import DraftStatusBanner from './DraftStatusBanner';
 
 function formatTimestamp(ts) {
   if (!ts) return '—';
@@ -52,8 +68,17 @@ function formatTimestamp(ts) {
 export default function InterviewDetailWorkspace({
   round,
   loading = false,
+  conductFocus = false,
   currentUser = null,
   canSubmitFeedback = true,
+  assistantQuestionsDraft = null,
+  assistantConductDraft = null,
+  assistantFeedbackDraft = null,
+  onAssistantDraftChange = null,
+  onAssistantDraftReceived = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null,
+  onOpenAssistant = null,
   onBack,
   onRoundUpdated,
   onOpenResumePreview,
@@ -61,10 +86,22 @@ export default function InterviewDetailWorkspace({
   onActivityChanged
 }) {
   const [notes, setNotes] = useState('');
+  const [questionItems, setQuestionItems] = useState([]);
+  const [conductNotes, setConductNotes] = useState(() => normalizeConductNotesObj({}));
+  const [customQuestionText, setCustomQuestionText] = useState('');
+  const [customQuestionCategory, setCustomQuestionCategory] = useState('Technical Knowledge');
+  const [assistantBusy, setAssistantBusy] = useState(false);
+  const [assistantActionLabel, setAssistantActionLabel] = useState('');
   const [notesUpdatedAt, setNotesUpdatedAt] = useState(null);
   const [savingNotes, setSavingNotes] = useState(false);
   const [downloadingResume, setDownloadingResume] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const conductSectionRef = useRef(null);
+  const activePrepDraft =
+    (assistantConductDraft?.appliedToForm ? assistantConductDraft : null) ||
+    (assistantQuestionsDraft?.appliedToForm ? assistantQuestionsDraft : null);
+  const syncedPrepRevRef = useRef('');
+  const syncedFbRevRef = useRef('');
 
   const [lifecycleConfirm, setLifecycleConfirm] = useState({
     open: false,
@@ -79,9 +116,81 @@ export default function InterviewDetailWorkspace({
   }, [onActivityChanged]);
 
   useEffect(() => {
+    if (loading || !round?.id) return;
+    if (conductFocus && conductSectionRef.current && typeof conductSectionRef.current.scrollIntoView === 'function') {
+      try {
+        conductSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (e) {
+        // ignore in jsdom
+      }
+    }
+  }, [loading, round?.id, conductFocus]);
+
+  useEffect(() => {
+    if (loading || !round?.id) return;
+    if (
+      activePrepDraft?.appliedToForm &&
+      activePrepDraft?.data &&
+      (!activePrepDraft.data.round_id || Number(activePrepDraft.data.round_id) === Number(round.id))
+    ) {
+      return;
+    }
     setNotes(round?.my_preparation_notes || '');
+    const savedCd = round?.my_conduct_data || {};
+    const savedQs = Array.isArray(savedCd.questions)
+      ? savedCd.questions.map((q, idx) => normalizeConductQuestionItem(q, idx)).filter(Boolean)
+      : [];
+    setQuestionItems(savedQs);
+    setConductNotes(normalizeConductNotesObj(savedCd.conduct_notes));
     setNotesUpdatedAt(round?.my_preparation_notes_updated_at || null);
-  }, [round?.id, round?.my_preparation_notes, round?.my_preparation_notes_updated_at]);
+  }, [loading, round?.id, round?.my_preparation_notes, round?.my_preparation_notes_updated_at, round?.my_conduct_data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (loading || !round?.id || !activePrepDraft?.appliedToForm || !activePrepDraft?.data) {
+      if (!activePrepDraft) syncedPrepRevRef.current = '';
+      return;
+    }
+    const revKey = `${activePrepDraft.module}:${activePrepDraft.draftId}:${activePrepDraft.assistantRevision || 0}:${round.id}`;
+    if (syncedPrepRevRef.current !== revKey) {
+      syncedPrepRevRef.current = revKey;
+      if (activePrepDraft.data.notes) {
+        setNotes(activePrepDraft.data.notes);
+      }
+      const incomingRaw =
+        Array.isArray(activePrepDraft.data.question_items) && activePrepDraft.data.question_items.length > 0
+          ? activePrepDraft.data.question_items
+          : Array.isArray(activePrepDraft.data.questions)
+            ? activePrepDraft.data.questions
+            : null;
+      if (incomingRaw) {
+        setQuestionItems(
+          incomingRaw.map((q, idx) => normalizeConductQuestionItem(q, idx)).filter(Boolean)
+        );
+      }
+      if (activePrepDraft.data.conduct_notes) {
+        setConductNotes(normalizeConductNotesObj(activePrepDraft.data.conduct_notes));
+      }
+    }
+  }, [loading, round?.id, activePrepDraft]);
+
+  useEffect(() => {
+    if (!round?.id || !assistantFeedbackDraft?.appliedToForm) {
+      if (!assistantFeedbackDraft) syncedFbRevRef.current = '';
+      return;
+    }
+    const draftRid = assistantFeedbackDraft.data?.round_id ? Number(assistantFeedbackDraft.data.round_id) : null;
+    if (draftRid && draftRid !== Number(round.id)) return;
+    const isAssistantOrTransfer =
+      assistantFeedbackDraft.lastModifiedBy === 'assistant' ||
+      assistantFeedbackDraft.source === 'assistant' ||
+      assistantFeedbackDraft.source === 'conduct_transfer';
+    if (!isAssistantOrTransfer) return;
+    const revKey = `${assistantFeedbackDraft.draftId}:${assistantFeedbackDraft.assistantRevision || 0}:${round.id}`;
+    if (syncedFbRevRef.current !== revKey) {
+      syncedFbRevRef.current = revKey;
+      setFeedbackOpen(true);
+    }
+  }, [round?.id, assistantFeedbackDraft]);
 
   if (loading) {
     return (
@@ -127,26 +236,275 @@ export default function InterviewDetailWorkspace({
   const canComplete = canCompleteInterviewRound(round);
   const hasSavedNotesDiff = (notes || '') !== (round.my_preparation_notes || '');
 
+  const formatNotesFromItems = (items, currNotes = notes) => {
+    if (!items.length) return currNotes;
+    const block = items
+      .map((it, idx) => `${idx + 1}. [${it.category || 'Role Competency'}] ${it.question}`)
+      .join('\n');
+    const cleanBase = (currNotes || '').trim();
+    if (!cleanBase || cleanBase.includes('Suggested Questions')) {
+      return `Suggested Questions for ${round.candidate_name || 'Candidate'} (${round.round_name || 'Interview'}):\n${block}`;
+    }
+    return `${cleanBase}\n\nSuggested Questions for ${round.candidate_name || 'Candidate'} (${round.round_name || 'Interview'}):\n${block}`;
+  };
+
+  const syncConductDraft = (nextItems, nextConductNotes, nextNotesText = notes) => {
+    if (!onAssistantDraftChange) return;
+    const modKey = activePrepDraft?.module || DRAFT_MODULES.CONDUCT_INTERVIEW;
+    onAssistantDraftChange(
+      modKey,
+      {
+        ...(activePrepDraft?.data || {}),
+        round_id: round.id,
+        candidate_id: round.candidate_id || null,
+        candidate_name: round.candidate_name || '',
+        round_name: round.round_name || '',
+        job_title: round.job_title || '',
+        questions: nextItems.map((it) => it.question),
+        question_items: nextItems,
+        conduct_notes: nextConductNotes,
+        notes: nextNotesText
+      },
+      { createIfMissing: true }
+    );
+  };
+
   const handleSaveNotes = async () => {
     setSavingNotes(true);
     try {
-      const saved = await saveRoundPreparationNote(round.id, notes);
+      const conductPayload = {
+        questions: questionItems,
+        conduct_notes: conductNotes
+      };
+      const saved = await saveRoundPreparationNote(round.id, notes, conductPayload);
       setNotes(saved?.notes ?? notes);
+      if (saved?.conduct_data) {
+        setQuestionItems(
+          (saved.conduct_data.questions || [])
+            .map((q, idx) => normalizeConductQuestionItem(q, idx))
+            .filter(Boolean)
+        );
+        setConductNotes(normalizeConductNotesObj(saved.conduct_data.conduct_notes));
+      }
       setNotesUpdatedAt(saved?.updated_at || new Date().toISOString());
       if (onRoundUpdated) {
         onRoundUpdated({
           ...round,
           my_preparation_notes: saved?.notes ?? notes,
+          my_conduct_data: saved?.conduct_data || conductPayload,
           my_preparation_notes_updated_at: saved?.updated_at || null,
-          has_preparation_notes: Boolean((saved?.notes || '').trim())
+          has_preparation_notes:
+            Boolean((saved?.notes || '').trim()) ||
+            questionItems.length > 0 ||
+            Object.values(conductNotes).some((v) => String(v || '').trim().length > 0)
         });
       }
-      toast.success('Private preparation notes saved.');
+      toast.success('Conduct interview questions & private preparation notes saved.');
+      if (activePrepDraft && onAssistantDraftSaved) onAssistantDraftSaved(activePrepDraft.module);
     } catch (err) {
       toast.error(err?.message || 'Failed to save preparation notes.');
     } finally {
       setSavingNotes(false);
     }
+  };
+
+  const buildLocalActiveConductDraft = () => {
+    const modKey = activePrepDraft?.module || DRAFT_MODULES.CONDUCT_INTERVIEW;
+    const base = activePrepDraft || {
+      draftId: `draft-conduct-local-${round.id}`,
+      module: modKey,
+      targetScreen: 'my-interviews',
+      data: {}
+    };
+    return serializeActiveDraftForAssistant({
+      ...base,
+      data: {
+        ...(base.data || {}),
+        round_id: round.id,
+        candidate_id: round.candidate_id || null,
+        candidate_name: round.candidate_name || '',
+        round_name: round.round_name || '',
+        job_title: round.job_title || '',
+        questions: questionItems.map((q) => q.question),
+        question_items: questionItems,
+        conduct_notes: conductNotes,
+        notes
+      }
+    });
+  };
+
+  const handleRunConductAssistant = async (promptText, label = 'Working...') => {
+    if (assistantBusy) return;
+    setAssistantBusy(true);
+    setAssistantActionLabel(label);
+    try {
+      const serialized = buildLocalActiveConductDraft();
+      const modKey = serialized?.module || DRAFT_MODULES.CONDUCT_INTERVIEW;
+      const res = await askHiringAssistant({
+        question: promptText,
+        screen: 'my-interviews',
+        candidate_id: round.candidate_id || null,
+        job_master_id: round.job_master_id || null,
+        interview_round_id: round.id,
+        input_mode: 'text',
+        active_draft: serialized,
+        active_drafts: serialized ? { [modKey]: serialized } : null
+      });
+      const reply = res?.reply || res;
+      if (reply?.structured_draft && onAssistantDraftReceived) {
+        onAssistantDraftReceived({
+          ...reply,
+          response_type: reply.response_type || 'structured_draft'
+        });
+        toast.success(reply.answer_text || 'Conduct workspace updated (Not Saved).');
+      } else if (reply?.answer_text) {
+        toast(reply.answer_text);
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Failed to run interview assistant action.');
+    } finally {
+      setAssistantBusy(false);
+      setAssistantActionLabel('');
+    }
+  };
+
+  const handleAddCustomQuestion = () => {
+    const trimmed = customQuestionText.trim();
+    if (!trimmed) {
+      toast.error('Enter a question first.');
+      return;
+    }
+    const nextItem = {
+      id: `q-custom-${Date.now().toString(36)}`,
+      question: trimmed,
+      category: customQuestionCategory || 'Custom Question',
+      source: 'manual',
+      asked: false,
+      note: '',
+      candidate_answer: '',
+      strong_answer_guide: ''
+    };
+    const nextItems = [...questionItems, nextItem];
+    const nextNotesText = formatNotesFromItems(nextItems, notes);
+    setQuestionItems(nextItems);
+    setNotes(nextNotesText);
+    setCustomQuestionText('');
+    syncConductDraft(nextItems, conductNotes, nextNotesText);
+    toast.success('Added custom question.');
+  };
+
+  const handleUpdateQuestionField = (idx, patch) => {
+    const nextItems = questionItems.map((it, i) => (i === idx ? { ...it, ...patch } : it));
+    const nextNotesText = patch.question !== undefined ? formatNotesFromItems(nextItems, notes) : notes;
+    setQuestionItems(nextItems);
+    if (patch.question !== undefined) setNotes(nextNotesText);
+    syncConductDraft(nextItems, conductNotes, nextNotesText);
+  };
+
+  const handleRemoveQuestion = (idx) => {
+    const nextItems = questionItems.filter((_, i) => i !== idx);
+    const nextNotesText = formatNotesFromItems(nextItems, notes);
+    setQuestionItems(nextItems);
+    setNotes(nextNotesText);
+    syncConductDraft(nextItems, conductNotes, nextNotesText);
+  };
+
+  const handleMoveQuestion = (idx, dir) => {
+    const target = idx + dir;
+    if (target < 0 || target >= questionItems.length) return;
+    const nextItems = [...questionItems];
+    const tmp = nextItems[idx];
+    nextItems[idx] = nextItems[target];
+    nextItems[target] = tmp;
+    const nextNotesText = formatNotesFromItems(nextItems, notes);
+    setQuestionItems(nextItems);
+    setNotes(nextNotesText);
+    syncConductDraft(nextItems, conductNotes, nextNotesText);
+  };
+
+  const handleConductNoteChange = (field, value) => {
+    const nextCn = { ...conductNotes, [field]: value };
+    setConductNotes(nextCn);
+    syncConductDraft(questionItems, nextCn, notes);
+  };
+
+  const handleTransferToFeedback = () => {
+    if (!canSubmitFeedback) {
+      toast.error('You do not have permission to submit interview feedback.');
+      return;
+    }
+    const discussed = questionItems.filter(
+      (q) => q.asked || (q.candidate_answer || '').trim() || (q.note || '').trim()
+    );
+    const qsSource = discussed.length > 0 ? discussed : questionItems;
+    const questionsAskedText = qsSource
+      .map((q, i) => `${i + 1}. [${q.category || 'General'}] ${q.question}`)
+      .join('\n');
+
+    const perQAnswers = questionItems
+      .filter((q) => (q.candidate_answer || '').trim())
+      .map((q) => `Q: ${q.question}\nCandidate Response: ${q.candidate_answer.trim()}`)
+      .join('\n\n');
+    const overallCandAnswers = (conductNotes.candidate_answers || '').trim();
+    const combinedResponses = [perQAnswers, overallCandAnswers].filter(Boolean).join('\n\n');
+
+    const perQNotes = questionItems
+      .filter((q) => (q.note || '').trim())
+      .map((q) => `Note on "${q.question.slice(0, 70)}": ${q.note.trim()}`)
+      .join('\n');
+    const combinedObs = [(conductNotes.observations || '').trim(), perQNotes].filter(Boolean).join('\n\n');
+    const combinedImprovements = [(conductNotes.weaknesses || '').trim(), (conductNotes.follow_up_notes || '').trim()]
+      .filter(Boolean)
+      .join('\n');
+
+    const prevSameRoundFb =
+      !assistantFeedbackDraft?.data?.round_id ||
+        Number(assistantFeedbackDraft.data.round_id) === Number(round.id)
+        ? assistantFeedbackDraft?.data
+        : null;
+
+    const feedbackDraftData = {
+      ...(prevSameRoundFb || {}),
+      round_id: round.id,
+      candidate_id: round.candidate_id || null,
+      candidate_name: round.candidate_name || '',
+      overall_rating: prevSameRoundFb?.overall_rating ?? null,
+      technical_rating: prevSameRoundFb?.technical_rating ?? null,
+      communication_rating: prevSameRoundFb?.communication_rating ?? null,
+      problem_solving_rating: prevSameRoundFb?.problem_solving_rating ?? null,
+      experience_rating: prevSameRoundFb?.experience_rating ?? null,
+      professionalism_rating: prevSameRoundFb?.professionalism_rating ?? null,
+      questions_asked: questionsAskedText || prevSameRoundFb?.questions_asked || '',
+      candidate_responses: combinedResponses || prevSameRoundFb?.candidate_responses || '',
+      key_strengths: (conductNotes.strengths || '').trim() || prevSameRoundFb?.key_strengths || '',
+      areas_of_improvement: combinedImprovements || prevSameRoundFb?.areas_of_improvement || '',
+      technical_observations: combinedObs || prevSameRoundFb?.technical_observations || '',
+      concerns_risks: (conductNotes.concerns || '').trim() || prevSameRoundFb?.concerns_risks || '',
+      communication_observations: prevSameRoundFb?.communication_observations || '',
+      experience_observations: prevSameRoundFb?.experience_observations || '',
+      additional_comments: prevSameRoundFb?.additional_comments || '',
+      recommended_next_steps: prevSameRoundFb?.recommended_next_steps || '',
+      decision: prevSameRoundFb?.decision || ''
+    };
+
+    if (onAssistantDraftReceived) {
+      onAssistantDraftReceived({
+        response_type: 'structured_draft',
+        structured_draft: {
+          draft_id: assistantFeedbackDraft?.draftId || `draft-fb-transfer-${round.id}`,
+          module: DRAFT_MODULES.INTERVIEW_FEEDBACK,
+          source: 'conduct_transfer',
+          target_screen: 'my-interviews',
+          status: 'draft_ready_for_review',
+          summary: `Conduct Transfer: ${round.candidate_name || 'Candidate'} (${round.round_name || 'Round'})`,
+          data: feedbackDraftData
+        }
+      });
+    } else if (onAssistantDraftChange) {
+      onAssistantDraftChange(DRAFT_MODULES.INTERVIEW_FEEDBACK, feedbackDraftData, { createIfMissing: true, source: 'conduct_transfer' });
+    }
+    setFeedbackOpen(true);
+    toast.success('Transferred recorded questions, answers, and notes into Interview Feedback (review & submit manually).');
   };
 
   const handleDownloadResume = async () => {
@@ -312,6 +670,16 @@ export default function InterviewDetailWorkspace({
                 Mark Completed
               </button>
             )}
+            {onOpenAssistant && round.status !== 'Cancelled' && (
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                Ask Assistant (Chat / Voice)
+              </button>
+            )}
             {canSubmitFeedback && round.status !== 'Cancelled' && (
               <button
                 type="button"
@@ -319,7 +687,13 @@ export default function InterviewDetailWorkspace({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 shadow-xs"
               >
                 <ClipboardCheck className="w-3.5 h-3.5" />
-                Submit Interview Feedback
+                {round.my_feedback_status === 'Submitted' || round.my_feedback_status === 'Resubmitted'
+                  ? 'View Submitted Feedback'
+                  : round.my_feedback_status === 'Revision Requested'
+                    ? 'Revise Interview Feedback'
+                    : round.my_feedback_status === 'Draft'
+                      ? 'Edit Feedback Draft'
+                      : 'Submit Feedback'}
               </button>
             )}
           </div>
@@ -473,17 +847,68 @@ export default function InterviewDetailWorkspace({
           </section>
 
           {/* Interview Preparation & Private Notes */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+          {/* Interview Conduct & Preparation Workspace */}
+          <section
+            ref={conductSectionRef}
+            className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ClipboardList className="w-4 h-4 text-purple-600" />
-                <h2 className="text-sm font-bold text-slate-900">Interview Preparation</h2>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Conduct Interview &amp; Preparation Workspace
+                </h2>
               </div>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                <Lock className="w-3 h-3" />
-                Private Prep Workspace · Not Official Feedback
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {round.status !== 'Cancelled' && (
+                  <button
+                    type="button"
+                    disabled={assistantBusy}
+                    onClick={() =>
+                      handleRunConductAssistant(
+                        `Generate tailored interview questions for ${round.candidate_name || 'this candidate'}`,
+                        'Generating contextual questions...'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50"
+                  >
+                    {assistantBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {questionItems.length > 0 ? 'Regenerate Questions' : 'Generate Interview Questions'}
+                  </button>
+                )}
+                {round.status !== 'Cancelled' && questionItems.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={assistantBusy}
+                    onClick={() =>
+                      handleRunConductAssistant(
+                        `Generate 3 additional non-duplicate interview questions for ${round.candidate_name || 'this candidate'}`,
+                        'Generating additional questions...'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    More Questions
+                  </button>
+                )}
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                  <Lock className="w-3 h-3" />
+                  Private Conduct Notes · Never Auto-Submitted
+                </span>
+              </div>
             </div>
+
+            {assistantBusy && assistantActionLabel && (
+              <div className="p-2.5 rounded-xl bg-purple-50 border border-purple-200 flex items-center gap-2 text-xs text-purple-800 font-medium">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                {assistantActionLabel}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
@@ -541,8 +966,367 @@ export default function InterviewDetailWorkspace({
               </div>
             </div>
 
+            {Array.isArray(round.previous_round_feedback) && round.previous_round_feedback.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-blue-50/50 border border-blue-200 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-blue-800">
+                    Previous Round Feedback (Authorized Read-Only)
+                  </p>
+                  <span className="text-[10px] font-semibold text-blue-600">
+                    {round.previous_round_feedback.length} prior submitted evaluation(s)
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {round.previous_round_feedback.map((pf, pIdx) => (
+                    <div
+                      key={`${pf.interview_round_id}-${pIdx}`}
+                      className="p-2.5 rounded-lg bg-white border border-blue-100 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900">
+                          {pf.round_name} ({pf.interview_type || 'Interview'})
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700">
+                          {pf.interviewer_name || 'Interviewer'} · Decision: {pf.decision || 'N/A'}
+                          {pf.overall_rating != null ? ` · Rating ${pf.overall_rating}/5` : ''}
+                        </span>
+                      </div>
+                      {pf.key_strengths && (
+                        <p className="text-[11px] text-slate-700">
+                          <span className="font-semibold text-emerald-700">Strengths:</span> {pf.key_strengths}
+                        </p>
+                      )}
+                      {pf.areas_of_improvement && (
+                        <p className="text-[11px] text-slate-700">
+                          <span className="font-semibold text-amber-700">Areas to Probe:</span> {pf.areas_of_improvement}
+                        </p>
+                      )}
+                      {pf.concerns_risks && (
+                        <p className="text-[11px] text-slate-700">
+                          <span className="font-semibold text-rose-700">Concerns:</span> {pf.concerns_risks}
+                        </p>
+                      )}
+                      {pf.questions_asked && (
+                        <p className="text-[11px] text-slate-500 whitespace-pre-line">
+                          <span className="font-semibold text-slate-600">Previously Asked Questions (Avoided in New Suggestions):</span>{' '}
+                          {pf.questions_asked}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Structured Editable Interview Questions Manager */}
+            <div className="pt-2 border-t border-slate-100 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-slate-900">
+                  Interactive Interview Questions ({questionItems.length})
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  All questions remain editable · Mark Asked · Add custom or AI-refined questions
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={customQuestionText}
+                  onChange={(e) => setCustomQuestionText(e.target.value)}
+                  placeholder="Add a custom interview question for this candidate..."
+                  aria-label="Add a custom interview question"
+                  className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                />
+                <select
+                  value={customQuestionCategory}
+                  onChange={(e) => setCustomQuestionCategory(e.target.value)}
+                  aria-label="Custom question category"
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs text-slate-700 bg-white"
+                >
+                  <option value="Technical Knowledge">Technical Knowledge</option>
+                  <option value="Practical Experience">Practical Experience</option>
+                  <option value="Problem Solving">Problem Solving</option>
+                  <option value="Scenario-Based">Scenario-Based</option>
+                  <option value="Communication">Communication</option>
+                  <option value="Leadership & Decision-Making">Leadership &amp; Decision-Making</option>
+                  <option value="Role Competency">Role Competency</option>
+                  <option value="Custom Question">Custom Question</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleAddCustomQuestion}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Custom Question
+                </button>
+              </div>
+
+              {questionItems.length === 0 ? (
+                <p className="text-xs text-slate-500 p-3 rounded-xl bg-slate-50 border border-dashed border-slate-200">
+                  No structured questions staged yet. Click <span className="font-semibold">Generate Interview Questions</span> or ask the Assistant via text/voice to generate non-duplicate contextual questions.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {questionItems.map((qItem, qIdx) => (
+                    <div
+                      key={qItem.id || qIdx}
+                      className={`p-3 rounded-xl border space-y-2 text-xs ${qItem.asked ? 'bg-emerald-50/40 border-emerald-200' : 'bg-slate-50/70 border-slate-200'
+                        }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="inline-flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(qItem.asked)}
+                              onChange={(e) => handleUpdateQuestionField(qIdx, { asked: e.target.checked })}
+                              className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                            />
+                            Q{qIdx + 1} · {qItem.asked ? 'Asked' : 'Mark Asked'}
+                          </label>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-50 text-purple-700 border border-purple-200">
+                            {qItem.category || 'Role Competency'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-white text-slate-600 border border-slate-200">
+                            {qItem.source === 'manual' ? 'Custom' : 'Assistant'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={assistantBusy}
+                            onClick={() =>
+                              handleRunConductAssistant(
+                                `Simplify question ${qIdx + 1}`,
+                                `Simplifying Q${qIdx + 1}...`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            <Wand2 className="w-3 h-3" />
+                            Simplify
+                          </button>
+                          <button
+                            type="button"
+                            disabled={assistantBusy}
+                            onClick={() =>
+                              handleRunConductAssistant(
+                                `Improve question ${qIdx + 1}`,
+                                `Improving Q${qIdx + 1}...`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            Improve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={assistantBusy}
+                            onClick={() =>
+                              handleRunConductAssistant(
+                                `Explain what a strong answer should demonstrate for question ${qIdx + 1}`,
+                                `Loading strong answer criteria for Q${qIdx + 1}...`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                          >
+                            <HelpCircle className="w-3 h-3" />
+                            Strong Answer Guide
+                          </button>
+                          <button
+                            type="button"
+                            disabled={qIdx === 0}
+                            onClick={() => handleMoveQuestion(qIdx, -1)}
+                            aria-label={`Move question ${qIdx + 1} up`}
+                            className="p-1 rounded-lg text-slate-500 hover:bg-slate-200/70 disabled:opacity-30"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={qIdx === questionItems.length - 1}
+                            onClick={() => handleMoveQuestion(qIdx, 1)}
+                            aria-label={`Move question ${qIdx + 1} down`}
+                            className="p-1 rounded-lg text-slate-500 hover:bg-slate-200/70 disabled:opacity-30"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveQuestion(qIdx)}
+                            aria-label={`Remove question ${qIdx + 1}`}
+                            className="p-1 rounded-lg text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={qItem.question}
+                        onChange={(e) => handleUpdateQuestionField(qIdx, { question: e.target.value })}
+                        aria-label={`Edit question ${qIdx + 1}`}
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                      />
+
+                      {qItem.strong_answer_guide && (
+                        <div className="p-2 rounded-lg bg-indigo-50/70 border border-indigo-200 text-[11px] text-indigo-900">
+                          <span className="font-bold">AI Strong Answer Guide (Rubric Only — Not Candidate Response):</span>{' '}
+                          {qItem.strong_answer_guide}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wide text-blue-700 mb-1">
+                            Candidate&apos;s Actual Response (Human Entry)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={qItem.candidate_answer || ''}
+                            onChange={(e) =>
+                              handleUpdateQuestionField(qIdx, {
+                                candidate_answer: e.target.value,
+                                asked: e.target.value.trim() ? true : qItem.asked
+                              })
+                            }
+                            aria-label={`Candidate answer for question ${qIdx + 1}`}
+                            placeholder="Record what the candidate actually said (never auto-filled by AI)..."
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-[11px] text-slate-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wide text-slate-600 mb-1">
+                            Interviewer Note for Question {qIdx + 1}
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={qItem.note || ''}
+                            onChange={(e) => handleUpdateQuestionField(qIdx, { note: e.target.value })}
+                            aria-label={`Interviewer note for question ${qIdx + 1}`}
+                            placeholder="Private interviewer observation on depth, clarity, or probing needed..."
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Structured Conduct Notes (Separating Candidate Answers vs Interviewer Observations) */}
+            <div className="pt-2 border-t border-slate-100 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-slate-900">
+                  Live Interview Conduct Notes &amp; Answers
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Record via typing, voice assistant, or click Transfer to Feedback Form when done
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-blue-50/50 border border-blue-200 space-y-1.5">
+                <label
+                  htmlFor="conduct-candidate-answers"
+                  className="block text-[11px] font-bold uppercase tracking-wide text-blue-800"
+                >
+                  Candidate Answers Summary (Actual Candidate Responses Only)
+                </label>
+                <textarea
+                  id="conduct-candidate-answers"
+                  rows={2}
+                  value={conductNotes.candidate_answers}
+                  onChange={(e) => handleConductNoteChange('candidate_answers', e.target.value)}
+                  placeholder="Summarize the candidate's actual verbal answers recorded during the interview..."
+                  className="w-full px-3 py-2 rounded-xl border border-blue-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="conduct-observations" className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Interviewer Observations
+                  </label>
+                  <textarea
+                    id="conduct-observations"
+                    rows={2}
+                    value={conductNotes.observations}
+                    onChange={(e) => handleConductNoteChange('observations', e.target.value)}
+                    placeholder="Technical depth, problem-solving approach, communication observations..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="conduct-strengths" className="block text-[11px] font-bold text-emerald-700 mb-1">
+                    Observed Strengths
+                  </label>
+                  <textarea
+                    id="conduct-strengths"
+                    rows={2}
+                    value={conductNotes.strengths}
+                    onChange={(e) => handleConductNoteChange('strengths', e.target.value)}
+                    placeholder="Key strengths demonstrated by candidate..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="conduct-weaknesses" className="block text-[11px] font-bold text-amber-700 mb-1">
+                    Weaknesses / Areas of Improvement
+                  </label>
+                  <textarea
+                    id="conduct-weaknesses"
+                    rows={2}
+                    value={conductNotes.weaknesses}
+                    onChange={(e) => handleConductNoteChange('weaknesses', e.target.value)}
+                    placeholder="Observed gaps, shallow areas, or topics needing deeper probing..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="conduct-concerns" className="block text-[11px] font-bold text-rose-700 mb-1">
+                    Concerns / Risks
+                  </label>
+                  <textarea
+                    id="conduct-concerns"
+                    rows={2}
+                    value={conductNotes.concerns}
+                    onChange={(e) => handleConductNoteChange('concerns', e.target.value)}
+                    placeholder="Any red flags, role alignment concerns, or constraints..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="conduct-followup-notes" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Follow-Up Notes
+                </label>
+                <textarea
+                  id="conduct-followup-notes"
+                  rows={2}
+                  value={conductNotes.follow_up_notes}
+                  onChange={(e) => handleConductNoteChange('follow_up_notes', e.target.value)}
+                  placeholder="Topics for next round or follow-up clarifications for HR..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800"
+                />
+              </div>
+            </div>
+
             {/* Private Preparation Notes Editor */}
             <div className="pt-2 border-t border-slate-100 space-y-2.5">
+              {activePrepDraft && (
+                <DraftStatusBanner
+                  draft={activePrepDraft}
+                  actionHint="Suggested questions & conduct notes synced below. Review/edit and save manually or transfer into Official Feedback."
+                  onDiscard={() => onDiscardAssistantDraft && onDiscardAssistantDraft(activePrepDraft.module)}
+                />
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="interviewer-prep-notes"
@@ -559,7 +1343,13 @@ export default function InterviewDetailWorkspace({
                 id="interviewer-prep-notes"
                 rows={4}
                 value={notes}
-                onChange={(e) => setNotes(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNotes(val);
+                  if (activePrepDraft && onAssistantDraftChange) {
+                    onAssistantDraftChange(activePrepDraft.module, { ...activePrepDraft.data, notes: val });
+                  }
+                }}
                 placeholder="Write private interview questions, key code/architecture areas to verify, or prep reminders. Only you can see these private prep notes — use Submit Interview Feedback for official evaluation."
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
               />
@@ -567,19 +1357,31 @@ export default function InterviewDetailWorkspace({
                 <p className="text-[11px] text-slate-500">
                   Strictly private to your account. Never shared with other interviewers or candidates.
                 </p>
-                <button
-                  type="button"
-                  onClick={handleSaveNotes}
-                  disabled={savingNotes}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
-                >
-                  {savingNotes ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" />
+                <div className="flex flex-wrap items-center gap-2">
+                  {canSubmitFeedback && round.status !== 'Cancelled' && (
+                    <button
+                      type="button"
+                      onClick={handleTransferToFeedback}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                    >
+                      <ArrowRightCircle className="w-3.5 h-3.5" />
+                      Transfer to Interview Feedback
+                    </button>
                   )}
-                  {hasSavedNotesDiff ? 'Save Preparation Notes' : 'Save Notes'}
-                </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveNotes}
+                    disabled={savingNotes}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {savingNotes ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    {hasSavedNotesDiff ? 'Save Preparation Notes' : 'Save Notes'}
+                  </button>
+                </div>
               </div>
             </div>
           </section>
@@ -855,8 +1657,13 @@ export default function InterviewDetailWorkspace({
         open={feedbackOpen}
         roundId={round?.id}
         currentUser={currentUser}
+        assistantDraft={assistantFeedbackDraft}
+        onDraftChange={(nextData, opts) => onAssistantDraftChange && onAssistantDraftChange('interview_feedback', nextData, opts)}
+        onDiscardDraft={() => onDiscardAssistantDraft && onDiscardAssistantDraft('interview_feedback')}
+        onOpenAssistant={onOpenAssistant}
         onClose={() => setFeedbackOpen(false)}
         onSubmitted={() => {
+          if (assistantFeedbackDraft && onAssistantDraftSaved) onAssistantDraftSaved('interview_feedback');
           if (activityCallbackRef.current) activityCallbackRef.current();
           if (onRoundUpdated && round) onRoundUpdated({ ...round });
         }}

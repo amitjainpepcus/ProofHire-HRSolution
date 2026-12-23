@@ -22,7 +22,8 @@ import {
   X,
   CheckCheck,
   Lock,
-  ClipboardCheck
+  ClipboardCheck,
+  Sparkles
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
@@ -196,7 +197,16 @@ export default function MyInterviewsScreen({
   onMarkNotificationRead = null,
   onMarkAllNotificationsRead = null,
   onViewCandidate = null,
-  onActivityChanged = null
+  onActivityChanged = null,
+  assistantQuestionsDraft = null,
+  assistantConductDraft = null,
+  assistantFeedbackDraft = null,
+  onAssistantDraftChange = null,
+  onAssistantDraftReceived = null,
+  onDiscardAssistantDraft = null,
+  onAssistantDraftSaved = null,
+  onSelectedRoundChange = null,
+  onOpenAssistant = null
 }) {
   const viewerTz = useMemo(() => getViewerTimeZone(), []);
   const [interviews, setInterviews] = useState([]);
@@ -232,7 +242,8 @@ export default function MyInterviewsScreen({
   const [workspaceState, setWorkspaceState] = useState({
     open: false,
     round: null,
-    loading: false
+    loading: false,
+    conductFocus: false
   });
   const [resumeTarget, setResumeTarget] = useState(null);
   const [jdModal, setJdModal] = useState({ open: false, round: null, loading: false });
@@ -261,7 +272,7 @@ export default function MyInterviewsScreen({
       setJobTitles(data.job_titles || []);
       setRoundNames(
         data.round_names ||
-          Array.from(new Set(list.map((iv) => iv.round_name).filter(Boolean))).sort()
+        Array.from(new Set(list.map((iv) => iv.round_name).filter(Boolean))).sort()
       );
       setSummary(
         data.summary || {
@@ -288,16 +299,69 @@ export default function MyInterviewsScreen({
     }
   }, [viewerTz]);
 
+  const lastAutoDraftRef = useRef({});
+
   useEffect(() => {
     loadMyInterviews();
   }, [loadMyInterviews]);
+
+  useEffect(() => {
+    if (loading) return;
+    const candidatesList = [
+      assistantFeedbackDraft,
+      assistantConductDraft,
+      assistantQuestionsDraft
+    ];
+    candidatesList.forEach((d) => {
+      if (!d || !d.appliedToForm) {
+        if (d?.module) delete lastAutoDraftRef.current[d.module];
+      }
+    });
+    const pendingDrafts = candidatesList.filter((d) => {
+      if (!d?.appliedToForm || !d?.data) return false;
+      const isAssistantOrTransfer =
+        d.lastModifiedBy === 'assistant' ||
+        d.source === 'assistant' ||
+        d.source === 'conduct_transfer';
+      if (!isAssistantOrTransfer) return false;
+      const revKey = `${d.module}:${d.draftId}:${d.assistantRevision || 0}`;
+      return lastAutoDraftRef.current[d.module] !== revKey;
+    });
+    if (!pendingDrafts.length) return;
+    const activeD = pendingDrafts[0];
+    const revKey = `${activeD.module}:${activeD.draftId}:${activeD.assistantRevision || 0}`;
+    if (!interviews.length) {
+      lastAutoDraftRef.current[activeD.module] = revKey;
+      toast.error(
+        'No assigned interview rounds were found for your account. Please ask an administrator to assign an interview round before applying feedback or question drafts.'
+      );
+      return;
+    }
+    const targetRoundId = activeD.data.round_id ? Number(activeD.data.round_id) : null;
+    const targetCandId = activeD.data.candidate_id ? Number(activeD.data.candidate_id) : null;
+    const matchedRound =
+      (targetRoundId && interviews.find((iv) => Number(iv.id) === targetRoundId)) ||
+      (targetCandId && interviews.find((iv) => Number(iv.candidate_id) === targetCandId)) ||
+      interviews[0];
+    if (matchedRound) {
+      pendingDrafts.forEach((pd) => {
+        lastAutoDraftRef.current[pd.module] = `${pd.module}:${pd.draftId}:${pd.assistantRevision || 0}`;
+      });
+      const alreadyOpenSameRound =
+        (workspaceState.open && Number(workspaceState.round?.id) === Number(matchedRound.id)) ||
+        (Boolean(feedbackRoundId) && Number(feedbackRoundId) === Number(matchedRound.id));
+      if (!alreadyOpenSameRound) {
+        openWorkspace(matchedRound);
+      }
+    }
+  }, [loading, interviews, workspaceState.open, workspaceState.round?.id, feedbackRoundId, assistantQuestionsDraft, assistantConductDraft, assistantFeedbackDraft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (externalNotifications !== null) return;
     setLoadingNotifications(true);
     getNotifications()
       .then((res) => setLocalNotifications(res.notifications || []))
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => setLoadingNotifications(false));
   }, [externalNotifications]);
 
@@ -404,24 +468,35 @@ export default function MyInterviewsScreen({
     });
   };
 
-  const openWorkspace = async (item) => {
-    setWorkspaceState({ open: true, round: item, loading: true });
+  useEffect(() => {
+    return () => {
+      if (onSelectedRoundChange) onSelectedRoundChange(null);
+    };
+  }, [onSelectedRoundChange]);
+
+  const openWorkspace = async (item, { conductFocus = false } = {}) => {
+    setWorkspaceState({ open: true, round: item, loading: true, conductFocus });
+    if (onSelectedRoundChange) onSelectedRoundChange(item);
     try {
       const full = await getInterviewRoundDetail(item.id);
+      const merged = {
+        viewer_date: item.viewer_date,
+        viewer_start_time: item.viewer_start_time,
+        viewer_end_time: item.viewer_end_time,
+        viewer_timezone: item.viewer_timezone || viewerTz,
+        ...full
+      };
       setWorkspaceState({
         open: true,
-        round: {
-          viewer_date: item.viewer_date,
-          viewer_start_time: item.viewer_start_time,
-          viewer_end_time: item.viewer_end_time,
-          viewer_timezone: item.viewer_timezone || viewerTz,
-          ...full
-        },
-        loading: false
+        round: merged,
+        loading: false,
+        conductFocus
       });
+      if (onSelectedRoundChange) onSelectedRoundChange(merged);
     } catch (err) {
       toast.error(err?.message || 'Could not load interview details.');
-      setWorkspaceState({ open: false, round: null, loading: false });
+      setWorkspaceState({ open: false, round: null, loading: false, conductFocus: false });
+      if (onSelectedRoundChange) onSelectedRoundChange(null);
     }
   };
 
@@ -482,10 +557,11 @@ export default function MyInterviewsScreen({
   };
 
   const handleWorkspaceRoundUpdated = (updated) => {
-    setWorkspaceState((prev) => ({
-      ...prev,
-      round: prev.round ? { ...prev.round, ...updated } : updated
-    }));
+    setWorkspaceState((prev) => {
+      const merged = prev.round ? { ...prev.round, ...updated } : updated;
+      if (onSelectedRoundChange) onSelectedRoundChange(merged);
+      return { ...prev, round: merged };
+    });
     loadMyInterviews();
   };
 
@@ -495,8 +571,20 @@ export default function MyInterviewsScreen({
         <InterviewDetailWorkspace
           round={workspaceState.round}
           loading={workspaceState.loading}
+          conductFocus={workspaceState.conductFocus}
           currentUser={currentUser}
-          onBack={() => setWorkspaceState({ open: false, round: null, loading: false })}
+          assistantQuestionsDraft={assistantQuestionsDraft}
+          assistantConductDraft={assistantConductDraft}
+          assistantFeedbackDraft={assistantFeedbackDraft}
+          onAssistantDraftChange={onAssistantDraftChange}
+          onAssistantDraftReceived={onAssistantDraftReceived}
+          onDiscardAssistantDraft={onDiscardAssistantDraft}
+          onAssistantDraftSaved={onAssistantDraftSaved}
+          onOpenAssistant={onOpenAssistant}
+          onBack={() => {
+            setWorkspaceState({ open: false, round: null, loading: false, conductFocus: false });
+            if (onSelectedRoundChange) onSelectedRoundChange(null);
+          }}
           onRoundUpdated={handleWorkspaceRoundUpdated}
           onOpenResumePreview={(r) =>
             setResumeTarget({
@@ -572,11 +660,10 @@ export default function MyInterviewsScreen({
               <button
                 type="button"
                 onClick={() => setActiveTab('dashboard')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  activeTab === 'dashboard'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeTab === 'dashboard'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+                  }`}
               >
                 <LayoutDashboard className="w-3.5 h-3.5" />
                 My Dashboard
@@ -584,11 +671,10 @@ export default function MyInterviewsScreen({
               <button
                 type="button"
                 onClick={() => setActiveTab('list')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  activeTab === 'list'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeTab === 'list'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+                  }`}
               >
                 <List className="w-3.5 h-3.5" />
                 My Interviews
@@ -596,11 +682,10 @@ export default function MyInterviewsScreen({
               <button
                 type="button"
                 onClick={() => setActiveTab('calendar')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  activeTab === 'calendar'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeTab === 'calendar'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+                  }`}
               >
                 <CalendarDays className="w-3.5 h-3.5" />
                 Calendar
@@ -608,11 +693,10 @@ export default function MyInterviewsScreen({
               <button
                 type="button"
                 onClick={() => setActiveTab('notifications')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  activeTab === 'notifications'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${activeTab === 'notifications'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+                  }`}
               >
                 <Bell className="w-3.5 h-3.5" />
                 Notifications
@@ -674,11 +758,10 @@ export default function MyInterviewsScreen({
                     setQuickFilter(qf.id);
                     if (qf.id === 'all') setStatusFilter('all');
                   }}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
-                    quickFilter === qf.id
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                  }`}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${quickFilter === qf.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
                 >
                   {qf.label}
                 </button>
@@ -822,9 +905,8 @@ export default function MyInterviewsScreen({
               {notifications.map((n) => (
                 <div
                   key={n.id}
-                  className={`py-3.5 px-3 rounded-xl flex flex-wrap items-start justify-between gap-3 ${
-                    n.is_read ? 'bg-white' : 'bg-blue-50/50'
-                  }`}
+                  className={`py-3.5 px-3 rounded-xl flex flex-wrap items-start justify-between gap-3 ${n.is_read ? 'bg-white' : 'bg-blue-50/50'
+                    }`}
                 >
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -932,9 +1014,8 @@ export default function MyInterviewsScreen({
                             </span>
                             {iv.my_feedback_status && (
                               <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                  getFeedbackStatusBadge(iv.my_feedback_status).className
-                                }`}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getFeedbackStatusBadge(iv.my_feedback_status).className
+                                  }`}
                               >
                                 Feedback: {iv.my_feedback_status}
                               </span>
@@ -943,9 +1024,8 @@ export default function MyInterviewsScreen({
                               iv.my_feedback_status !== 'Pending' &&
                               iv.my_feedback_status !== 'Draft' && (
                                 <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                    getApprovalStatusBadge(iv.my_feedback_approval_status).className
-                                  }`}
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getApprovalStatusBadge(iv.my_feedback_approval_status).className
+                                    }`}
                                 >
                                   Approval: {iv.my_feedback_approval_status}
                                 </span>
@@ -976,6 +1056,16 @@ export default function MyInterviewsScreen({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {iv.status !== 'Cancelled' && (
+                            <button
+                              type="button"
+                              onClick={() => openWorkspace(iv, { conductFocus: true })}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              Conduct Interview
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => openWorkspace(iv)}
@@ -987,7 +1077,10 @@ export default function MyInterviewsScreen({
                           {iv.status !== 'Cancelled' && (
                             <button
                               type="button"
-                              onClick={() => setFeedbackRoundId(iv.id)}
+                              onClick={() => {
+                                if (onSelectedRoundChange) onSelectedRoundChange(iv);
+                                setFeedbackRoundId(iv.id);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800"
                             >
                               <ClipboardCheck className="w-3.5 h-3.5" />
@@ -1206,6 +1299,16 @@ export default function MyInterviewsScreen({
                         </td>
                         <td className="py-3.5 pl-2.5 pr-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
+                            {iv.status !== 'Cancelled' && (
+                              <button
+                                type="button"
+                                onClick={() => openWorkspace(iv, { conductFocus: true })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                Conduct Interview
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => openWorkspace(iv)}
@@ -1273,7 +1376,10 @@ export default function MyInterviewsScreen({
                             {iv.status !== 'Cancelled' && (
                               <button
                                 type="button"
-                                onClick={() => setFeedbackRoundId(iv.id)}
+                                onClick={() => {
+                                  if (onSelectedRoundChange) onSelectedRoundChange(iv);
+                                  setFeedbackRoundId(iv.id);
+                                }}
                                 title="Submit Interview Feedback"
                                 className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-900 text-white hover:bg-slate-800"
                               >
@@ -1425,11 +1531,10 @@ export default function MyInterviewsScreen({
                   key={scale}
                   type="button"
                   onClick={() => setCalendarScale(scale)}
-                  className={`px-3 py-1 rounded-lg font-semibold capitalize transition-colors ${
-                    calendarScale === scale
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                  className={`px-3 py-1 rounded-lg font-semibold capitalize transition-colors ${calendarScale === scale
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                    }`}
                 >
                   {scale}
                 </button>
@@ -1438,9 +1543,8 @@ export default function MyInterviewsScreen({
           </div>
 
           <div
-            className={`grid gap-2 ${
-              calendarScale === 'day' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-7'
-            }`}
+            className={`grid gap-2 ${calendarScale === 'day' ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-7'
+              }`}
           >
             {calendarDays.map((d) => {
               const ymd = formatYmd(d);
@@ -1449,11 +1553,10 @@ export default function MyInterviewsScreen({
               return (
                 <div
                   key={ymd}
-                  className={`rounded-xl border p-2.5 min-h-[115px] space-y-1.5 ${
-                    calendarScale === 'month' && !inCurrentMonth
-                      ? 'bg-slate-50/50 border-slate-100 text-slate-400'
-                      : 'bg-white border-slate-200'
-                  }`}
+                  className={`rounded-xl border p-2.5 min-h-[115px] space-y-1.5 ${calendarScale === 'month' && !inCurrentMonth
+                    ? 'bg-slate-50/50 border-slate-100 text-slate-400'
+                    : 'bg-white border-slate-200'
+                    }`}
                 >
                   <div className="text-[11px] font-semibold flex items-center justify-between">
                     <span>
@@ -1535,8 +1638,16 @@ export default function MyInterviewsScreen({
         open={Boolean(feedbackRoundId)}
         roundId={feedbackRoundId}
         currentUser={currentUser}
-        onClose={() => setFeedbackRoundId(null)}
+        assistantDraft={assistantFeedbackDraft}
+        onDraftChange={(nextData, opts) => onAssistantDraftChange && onAssistantDraftChange('interview_feedback', nextData, opts)}
+        onDiscardDraft={() => onDiscardAssistantDraft && onDiscardAssistantDraft('interview_feedback')}
+        onOpenAssistant={onOpenAssistant}
+        onClose={() => {
+          setFeedbackRoundId(null);
+          if (onSelectedRoundChange) onSelectedRoundChange(null);
+        }}
         onSubmitted={() => {
+          if (assistantFeedbackDraft && onAssistantDraftSaved) onAssistantDraftSaved('interview_feedback');
           loadMyInterviews();
           if (activityCallbackRef.current) activityCallbackRef.current();
         }}

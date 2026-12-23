@@ -57,8 +57,15 @@ export function AuthProvider({ children }) {
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(() => isRecoveryInUrl());
   const [urlAuthError, setUrlAuthError] = useState(() => readUrlAuthError());
 
-  const syncBackendProfile = useCallback(async (activeSession) => {
-    if (!activeSession?.access_token) {
+  const backendProfileRef = useRef(null);
+  backendProfileRef.current = backendProfile;
+  const refreshPromiseRef = useRef(null);
+  const refreshCooldownUntilRef = useRef(0);
+  const syncPromiseRef = useRef({ token: null, promise: null });
+
+  const syncBackendProfile = useCallback(async (activeSession, { skipAuthRetry = false } = {}) => {
+    const token = activeSession?.access_token;
+    if (!token) {
       setBackendProfile(null);
       setAccountDeactivated(false);
       setDeactivationError('');
@@ -66,31 +73,125 @@ export function AuthProvider({ children }) {
       return null;
     }
 
-    setProfileLoading(true);
-    setProfileError('');
-    try {
-      const me = await getAuthMe(activeSession.access_token);
-      if (me && me.role) {
-        setBackendProfile(me);
-        setAccountDeactivated(me.is_active === false);
-        setDeactivationError(me.is_active === false ? 'Your account has been deactivated. Contact a Super Admin.' : '');
-        return me;
-      }
-      setBackendProfile(null);
-      setProfileError('Backend did not return role information.');
-      return null;
-    } catch (err) {
-      if (err?.status === 403) {
-        setBackendProfile(null);
-        setAccountDeactivated(true);
-        setDeactivationError(err.message || 'Your account has been deactivated. Contact a Super Admin.');
-      } else {
-        setProfileError(err?.message || 'Unable to verify role with backend API.');
-      }
-      return null;
-    } finally {
-      setProfileLoading(false);
+    if (syncPromiseRef.current.token === token && syncPromiseRef.current.promise) {
+      return syncPromiseRef.current.promise;
     }
+
+    const sameUserLoaded =
+      Boolean(backendProfileRef.current) &&
+      (!activeSession?.user?.id || backendProfileRef.current?.id === activeSession.user.id);
+    if (!sameUserLoaded) {
+      setProfileLoading(true);
+    }
+    setProfileError('');
+
+    const runSync = (async () => {
+      try {
+        const me = await getAuthMe(token, { _skipAuthRetry: skipAuthRetry });
+        if (me && me.role) {
+          setBackendProfile(me);
+          setAccountDeactivated(me.is_active === false);
+          setDeactivationError(me.is_active === false ? 'Your account has been deactivated. Contact a Super Admin.' : '');
+          return me;
+        }
+        if (!sameUserLoaded) {
+          setBackendProfile(null);
+          setProfileError('Backend did not return role information.');
+        }
+        return null;
+      } catch (err) {
+        if (err?.status === 403) {
+          setBackendProfile(null);
+          setAccountDeactivated(true);
+          setDeactivationError(err.message || 'Your account has been deactivated. Contact a Super Admin.');
+        } else {
+          setProfileError(err?.message || 'Unable to verify role with backend API.');
+        }
+        return null;
+      } finally {
+        setProfileLoading(false);
+        if (syncPromiseRef.current.token === token) {
+          syncPromiseRef.current = { token: null, promise: null };
+        }
+      }
+    })();
+
+    syncPromiseRef.current = { token, promise: runSync };
+    return runSync;
+  }, []);
+
+  const ensureFreshAccessToken = useCallback(async (failedToken = null) => {
+    if (!supabase) return null;
+
+    if (
+      sessionRef.current?.access_token &&
+      failedToken &&
+      sessionRef.current.access_token !== failedToken
+    ) {
+      return sessionRef.current.access_token;
+    }
+
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+
+    if (Date.now() < refreshCooldownUntilRef.current) {
+      return null;
+    }
+
+    const refreshWork = (async () => {
+      try {
+        const { data: existingData } = await supabase.auth.getSession();
+        const existingSession = existingData?.session || null;
+        if (
+          existingSession?.access_token &&
+          failedToken &&
+          existingSession.access_token !== failedToken &&
+          (!existingSession.expires_at || Number(existingSession.expires_at) * 1000 > Date.now() + 5000)
+        ) {
+          sessionRef.current = existingSession;
+          setSession(existingSession);
+          refreshCooldownUntilRef.current = 0;
+          return existingSession.access_token;
+        }
+
+        const { data, error } = await supabase.auth.refreshSession();
+        if (!error && data?.session?.access_token) {
+          sessionRef.current = data.session;
+          setSession(data.session);
+          refreshCooldownUntilRef.current = 0;
+          return data.session.access_token;
+        }
+
+        const { data: retryData } = await supabase.auth.getSession();
+        const retrySession = retryData?.session || null;
+        if (
+          retrySession?.access_token &&
+          (!failedToken || retrySession.access_token !== failedToken) &&
+          (!retrySession.expires_at || Number(retrySession.expires_at) * 1000 > Date.now() + 5000)
+        ) {
+          sessionRef.current = retrySession;
+          setSession(retrySession);
+          refreshCooldownUntilRef.current = 0;
+          return retrySession.access_token;
+        }
+
+        refreshCooldownUntilRef.current = Date.now() + 5000;
+        await supabase.auth.signOut().catch(() => { });
+        sessionRef.current = null;
+        setSession(null);
+        setBackendProfile(null);
+        return null;
+      } catch (e) {
+        refreshCooldownUntilRef.current = Date.now() + 5000;
+        return null;
+      } finally {
+        refreshPromiseRef.current = null;
+      }
+    })();
+
+    refreshPromiseRef.current = refreshWork;
+    return refreshWork;
   }, []);
 
   useEffect(() => {
@@ -105,7 +206,15 @@ export function AuthProvider({ children }) {
       try {
         const { data, error } = await supabase.auth.getSession();
         if (!mounted) return;
-        const nextSession = !error ? data?.session || null : null;
+        let nextSession = !error ? data?.session || null : null;
+        if (
+          nextSession?.expires_at &&
+          Number(nextSession.expires_at) * 1000 <= Date.now() + 30000
+        ) {
+          const freshToken = await ensureFreshAccessToken(nextSession.access_token);
+          if (!mounted) return;
+          nextSession = freshToken ? sessionRef.current : null;
+        }
         sessionRef.current = nextSession;
         setSession(nextSession);
         if (nextSession) {
@@ -129,12 +238,15 @@ export function AuthProvider({ children }) {
         setBackendProfile(null);
         setAccountDeactivated(false);
         setDeactivationError('');
+        syncPromiseRef.current = { token: null, promise: null };
       } else if (event === 'USER_UPDATED') {
         setIsPasswordRecovery(false);
       }
 
-      if (nextSession && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+      if (nextSession && (event === 'SIGNED_IN' || event === 'USER_UPDATED')) {
         syncBackendProfile(nextSession);
+      } else if (nextSession && event === 'TOKEN_REFRESHED') {
+        syncBackendProfile(nextSession, { skipAuthRetry: true });
       }
       setLoading(false);
     });
@@ -143,7 +255,7 @@ export function AuthProvider({ children }) {
       mounted = false;
       listener?.subscription?.unsubscribe();
     };
-  }, [syncBackendProfile]);
+  }, [ensureFreshAccessToken, syncBackendProfile]);
 
   const getAccessToken = useCallback(async () => {
     if (sessionRef.current?.access_token) {
@@ -172,21 +284,8 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     setAuthTokenProvider(getAccessToken);
-    setUnauthorizedHandler(async () => {
-      if (!supabase) return null;
-      const { data, error } = await supabase.auth.refreshSession();
-      if (!error && data?.session?.access_token) {
-        sessionRef.current = data.session;
-        setSession(data.session);
-        return data.session.access_token;
-      }
-      await supabase.auth.signOut();
-      sessionRef.current = null;
-      setSession(null);
-      setBackendProfile(null);
-      return null;
-    });
-  }, [getAccessToken]);
+    setUnauthorizedHandler((failedToken = null) => ensureFreshAccessToken(failedToken));
+  }, [getAccessToken, ensureFreshAccessToken]);
 
   const signIn = useCallback(
     async ({ email, password }) => {
@@ -194,6 +293,8 @@ export function AuthProvider({ children }) {
       setUrlAuthError('');
       setAccountDeactivated(false);
       setDeactivationError('');
+      refreshCooldownUntilRef.current = 0;
+      refreshPromiseRef.current = null;
       const { data, error } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password
@@ -290,7 +391,8 @@ export function AuthProvider({ children }) {
       displayName,
       initials,
       role,
-      roleLabel: getRoleLabel(role),
+      roleId: backendProfile?.role_id || null,
+      roleLabel: getRoleLabel(role, backendProfile?.role_name),
       isActive: backendProfile ? backendProfile.is_active !== false : true,
       permissions,
       createdAt: backendProfile?.created_at || null,

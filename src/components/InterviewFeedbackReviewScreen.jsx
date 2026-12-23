@@ -428,6 +428,11 @@ function RoundFeedbackCompareModal({ open, round, onClose, onRequestRevision }) 
                         <div className="text-[11px] text-slate-500">{entry.interviewer_email}</div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {fb?.feedback_mode && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 capitalize">
+                            {fb.feedback_mode === 'short' ? 'Short Feedback' : 'Detailed Feedback'}
+                          </span>
+                        )}
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${stBadge.className}`}>
                           {stBadge.label}
                         </span>
@@ -522,6 +527,7 @@ function RoundFeedbackCompareModal({ open, round, onClose, onRequestRevision }) 
                             ['Concerns / Risks', fb.concerns_risks],
                             ['Questions Asked', fb.questions_asked],
                             ['Candidate Responses', fb.candidate_responses],
+                            ['Supporting Evidence & Examples', fb.supporting_evidence],
                             ['Additional Comments', fb.additional_comments],
                             ['Recommended Next Steps', fb.recommended_next_steps],
                             ['Score Disagreement Explanation', fb.score_decision_disagreement_reason]

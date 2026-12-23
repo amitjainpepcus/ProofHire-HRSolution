@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   Briefcase,
   Plus,
@@ -33,6 +33,7 @@ import {
   formatExperienceRange,
   jobMasterToForm
 } from '../utils/jobFormat';
+import { logDraftDiagnostic } from '../utils/assistantDrafts';
 
 export default function JobMasterScreen({
   jobs = [],
@@ -41,7 +42,17 @@ export default function JobMasterScreen({
   onRefreshJobs,
   onUseInScreening,
   onOpenWorkflows,
-  onWorkflowChanged
+  onWorkflowChanged,
+  assistantJobDraft = null,
+  assistantWorkflowDraft = null,
+  onApplyAssistantJobDraft,
+  onAssistantJobDraftChange,
+  onManualFormDirtyChange,
+  onDiscardAssistantJobDraft,
+  onAssistantJobDraftSaved,
+  onOpenAssistant,
+  focusedJobId = null,
+  onClearFocusedJob
 }) {
   const [mode, setMode] = useState('list'); // 'list' | 'view' | 'create' | 'edit'
   const [selectedJob, setSelectedJob] = useState(null);
@@ -51,7 +62,9 @@ export default function JobMasterScreen({
   const [saving, setSaving] = useState(false);
 
   const [confirmTarget, setConfirmTarget] = useState(null);
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const lastAppliedJobDraftKeyRef = useRef('');
 
   const [jobWfLoading, setJobWfLoading] = useState(false);
   const [jobActiveWorkflow, setJobActiveWorkflow] = useState(null);
@@ -85,6 +98,45 @@ export default function JobMasterScreen({
     }
   }, [mode, selectedJob, loadSelectedJobWorkflow]);
 
+  // Synchronize applied assistant Job Master draft cleanly into form
+  useEffect(() => {
+    if (!assistantJobDraft || !assistantJobDraft.appliedToForm || !assistantJobDraft.data) {
+      if (!assistantJobDraft) lastAppliedJobDraftKeyRef.current = '';
+      return;
+    }
+    const revKey = `${assistantJobDraft.draftId}:${assistantJobDraft.assistantRevision || 0}:applied`;
+    if (lastAppliedJobDraftKeyRef.current !== revKey) {
+      lastAppliedJobDraftKeyRef.current = revKey;
+      const existingMatch = assistantJobDraft.existingJobId
+        ? jobs.find((j) => Number(j.id) === Number(assistantJobDraft.existingJobId))
+        : null;
+      logDraftDiagnostic('job_master_screen_sync', {
+        draftId: assistantJobDraft.draftId,
+        revision: assistantJobDraft.assistantRevision || 0,
+        targetMode: existingMatch && assistantJobDraft.mode === 'edit' ? 'edit' : 'create',
+        hasTitle: Boolean(assistantJobDraft.data?.job_title)
+      });
+      if (existingMatch && assistantJobDraft.mode === 'edit') {
+        setSelectedJob(existingMatch);
+        setMode('edit');
+      } else {
+        setSelectedJob(null);
+        setMode('create');
+      }
+    }
+  }, [assistantJobDraft, jobs]);
+
+  // Handle direct "Show the saved <Job>" or "Open Job Master" navigation to a saved job
+  useEffect(() => {
+    if (!focusedJobId || !jobs.length) return;
+    const found = jobs.find((j) => Number(j.id) === Number(focusedJobId));
+    if (found) {
+      setSelectedJob(found);
+      setMode('view');
+    }
+    if (onClearFocusedJob) onClearFocusedJob();
+  }, [focusedJobId, jobs, onClearFocusedJob]);
+
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return jobs.filter((job) => {
@@ -110,9 +162,11 @@ export default function JobMasterScreen({
     try {
       const created = await createJobMaster(payload);
       if (onRefreshJobs) await onRefreshJobs();
+      if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+      if (onAssistantJobDraftSaved) onAssistantJobDraftSaved(created);
       setSelectedJob(created);
-      setMode('list');
-      toast.success(`Saved "${created.job_title}" to Job Master.`);
+      setMode('view');
+      toast.success(`Saved Job #${created.id}: "${created.job_title}" in Job Master.`);
     } catch (err) {
       toast.error(err.message || 'Failed to create job.');
     } finally {
@@ -126,9 +180,11 @@ export default function JobMasterScreen({
     try {
       const updated = await updateJobMaster(selectedJob.id, payload);
       if (onRefreshJobs) await onRefreshJobs();
+      if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+      if (onAssistantJobDraftSaved) onAssistantJobDraftSaved(updated);
       setSelectedJob(updated);
       setMode('view');
-      toast.success(`Updated "${updated.job_title}".`);
+      toast.success(`Saved updates to Job #${updated.id}: "${updated.job_title}".`);
     } catch (err) {
       toast.error(err.message || 'Failed to update job.');
     } finally {
@@ -166,28 +222,98 @@ export default function JobMasterScreen({
   };
 
   if (mode === 'create') {
+    const activeCreateDraftMeta =
+      assistantJobDraft && assistantJobDraft.appliedToForm
+        ? {
+            draftId: assistantJobDraft.draftId,
+            revisionKey: `${assistantJobDraft.draftId}:${assistantJobDraft.assistantRevision || 0}`,
+            suggestedFields: assistantJobDraft.suggestedFields,
+            warnings: assistantJobDraft.validation?.warnings || [],
+            hasManualEdits: assistantJobDraft.hasManualEdits
+          }
+        : null;
     return (
       <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto">
         <JobMasterForm
-          initialForm={emptyJobMasterForm()}
+          key={activeCreateDraftMeta ? `draft-${activeCreateDraftMeta.draftId}` : 'manual-create'}
+          initialForm={activeCreateDraftMeta ? assistantJobDraft.data : emptyJobMasterForm()}
           isEditing={false}
           saving={saving}
+          draftMeta={activeCreateDraftMeta}
+          onFormChange={activeCreateDraftMeta ? onAssistantJobDraftChange : null}
+          onManualDirtyChange={onManualFormDirtyChange}
+          onDiscardDraft={activeCreateDraftMeta ? () => setDiscardDraftConfirmOpen(true) : null}
           onSave={handleCreate}
-          onCancel={() => setMode('list')}
+          onCancel={() => {
+            lastAppliedJobDraftKeyRef.current = '';
+            if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+            setMode('list');
+          }}
+        />
+        <ConfirmModal
+          open={discardDraftConfirmOpen}
+          title="Discard unsaved Job Master draft?"
+          description="This discards the AI-prepared Job Master draft and any unsaved edits in the form. Saved jobs in the database are unaffected."
+          confirmLabel="Discard Draft"
+          destructive
+          onConfirm={() => {
+            setDiscardDraftConfirmOpen(false);
+            lastAppliedJobDraftKeyRef.current = '';
+            if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+            if (onDiscardAssistantJobDraft) onDiscardAssistantJobDraft();
+            setMode('list');
+          }}
+          onCancel={() => setDiscardDraftConfirmOpen(false)}
         />
       </div>
     );
   }
 
   if (mode === 'edit' && selectedJob) {
+    const activeEditDraftMeta =
+      assistantJobDraft &&
+      assistantJobDraft.appliedToForm &&
+      Number(assistantJobDraft.existingJobId) === Number(selectedJob.id)
+        ? {
+            draftId: assistantJobDraft.draftId,
+            revisionKey: `${assistantJobDraft.draftId}:${assistantJobDraft.assistantRevision || 0}`,
+            suggestedFields: assistantJobDraft.suggestedFields,
+            warnings: assistantJobDraft.validation?.warnings || [],
+            hasManualEdits: assistantJobDraft.hasManualEdits
+          }
+        : null;
     return (
       <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto">
         <JobMasterForm
-          initialForm={jobMasterToForm(selectedJob)}
+          key={activeEditDraftMeta ? `edit-draft-${activeEditDraftMeta.draftId}` : `edit-${selectedJob.id}`}
+          initialForm={activeEditDraftMeta ? assistantJobDraft.data : jobMasterToForm(selectedJob)}
           isEditing={true}
           saving={saving}
+          draftMeta={activeEditDraftMeta}
+          onFormChange={activeEditDraftMeta ? onAssistantJobDraftChange : null}
+          onManualDirtyChange={onManualFormDirtyChange}
+          onDiscardDraft={activeEditDraftMeta ? () => setDiscardDraftConfirmOpen(true) : null}
           onSave={handleUpdate}
-          onCancel={() => setMode('view')}
+          onCancel={() => {
+            lastAppliedJobDraftKeyRef.current = '';
+            if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+            setMode('view');
+          }}
+        />
+        <ConfirmModal
+          open={discardDraftConfirmOpen}
+          title="Discard unsaved Job Master changes?"
+          description="This discards the AI-prepared draft updates for this job without modifying the saved database record."
+          confirmLabel="Discard Draft"
+          destructive
+          onConfirm={() => {
+            setDiscardDraftConfirmOpen(false);
+            lastAppliedJobDraftKeyRef.current = '';
+            if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+            if (onDiscardAssistantJobDraft) onDiscardAssistantJobDraft();
+            setMode('view');
+          }}
+          onCancel={() => setDiscardDraftConfirmOpen(false)}
         />
       </div>
     );
@@ -242,6 +368,9 @@ export default function JobMasterScreen({
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2.5">
                 <h2 className="text-xl font-bold text-slate-900">{selectedJob.job_title}</h2>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                  Saved Job #{selectedJob.id}
+                </span>
                 <span
                   className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
                     isActive
@@ -255,6 +384,12 @@ export default function JobMasterScreen({
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
                 <span>Department: <strong className="text-slate-700">{selectedJob.department || 'Not specified'}</strong></span>
+                {selectedJob.employment_type && (
+                  <span>Employment Type: <strong className="text-slate-700">{selectedJob.employment_type}</strong></span>
+                )}
+                {selectedJob.location && (
+                  <span>Location: <strong className="text-slate-700">{selectedJob.location}</strong></span>
+                )}
                 <span>Experience: <strong className="text-slate-700">{formatExperienceRange(selectedJob.min_experience, selectedJob.max_experience)}</strong></span>
                 <span>Linked Evaluations: <strong className="text-slate-700">{selectedJob.usage_count || 0}</strong></span>
               </div>
@@ -386,6 +521,35 @@ export default function JobMasterScreen({
               </button>
             )}
           </div>
+
+          {assistantWorkflowDraft &&
+            assistantWorkflowDraft.data &&
+            (!assistantWorkflowDraft.jobMasterId || Number(assistantWorkflowDraft.jobMasterId) === Number(selectedJob.id)) && (
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-900 font-bold text-[10px]">
+                      Workflow Draft – Not Saved
+                    </span>
+                    <span className="font-semibold">
+                      {assistantWorkflowDraft.data.name || `${selectedJob.job_title} Interview Workflow`} ({assistantWorkflowDraft.data.rounds?.length || 0} rounds)
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    Open in Interview Workflow Builder to edit rounds, save, and activate for this job.
+                  </p>
+                </div>
+                {canManageWorkflows && onOpenWorkflows && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenWorkflows(selectedJob.id, 'assistant_draft')}
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700 shadow-xs"
+                  >
+                    Open in Workflow Builder
+                  </button>
+                )}
+              </div>
+            )}
 
           {jobWfLoading ? (
             <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-500">
@@ -555,6 +719,20 @@ export default function JobMasterScreen({
           onConfirm={handleConfirmDelete}
           onCancel={() => !deleting && setConfirmTarget(null)}
         />
+
+        <ConfirmModal
+          open={discardDraftConfirmOpen}
+          title="Discard unsaved Job Master draft?"
+          description="This discards the AI-prepared Job Master draft without changing saved records."
+          confirmLabel="Discard Draft"
+          destructive
+          onConfirm={() => {
+            setDiscardDraftConfirmOpen(false);
+            lastAppliedJobDraftKeyRef.current = '';
+            if (onDiscardAssistantJobDraft) onDiscardAssistantJobDraft();
+          }}
+          onCancel={() => setDiscardDraftConfirmOpen(false)}
+        />
       </div>
     );
   }
@@ -562,6 +740,43 @@ export default function JobMasterScreen({
   // List View
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-5">
+      {assistantJobDraft && assistantJobDraft.data && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-200/80 text-amber-900 font-bold text-[11px]">
+              Draft – Not Saved
+            </span>
+            <span className="font-semibold">
+              Assistant Job Draft: {assistantJobDraft.data.job_title || 'Untitled Job'}
+              {assistantJobDraft.data.department ? ` (${assistantJobDraft.data.department})` : ''}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (onApplyAssistantJobDraft) {
+                  onApplyAssistantJobDraft();
+                } else {
+                  setSelectedJob(null);
+                  setMode('create');
+                }
+              }}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700"
+            >
+              Open Draft Form
+            </button>
+            <button
+              type="button"
+              onClick={() => setDiscardDraftConfirmOpen(true)}
+              className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50"
+            >
+              Discard Draft
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="text-xs text-slate-500">
           <span className="font-semibold text-slate-900">{filteredJobs.length}</span> of{' '}
@@ -571,6 +786,7 @@ export default function JobMasterScreen({
         <button
           type="button"
           onClick={() => {
+            if (onManualFormDirtyChange) onManualFormDirtyChange(false);
             setSelectedJob(null);
             setMode('create');
           }}
@@ -933,6 +1149,21 @@ export default function JobMasterScreen({
         loading={deleting}
         onConfirm={handleConfirmDelete}
         onCancel={() => !deleting && setConfirmTarget(null)}
+      />
+
+      <ConfirmModal
+        open={discardDraftConfirmOpen}
+        title="Discard unsaved Job Master draft?"
+        description="This discards the AI-prepared Job Master draft without modifying saved records."
+        confirmLabel="Discard Draft"
+        destructive
+        onConfirm={() => {
+          setDiscardDraftConfirmOpen(false);
+          lastAppliedJobDraftKeyRef.current = '';
+          if (onManualFormDirtyChange) onManualFormDirtyChange(false);
+          if (onDiscardAssistantJobDraft) onDiscardAssistantJobDraft();
+        }}
+        onCancel={() => setDiscardDraftConfirmOpen(false)}
       />
     </div>
   );

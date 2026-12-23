@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { BrowserRouter, Routes, Route, useInRouterContext } from 'react-router-dom';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { BrowserRouter, Routes, Route, useInRouterContext, useNavigate, useLocation } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 import toast from 'react-hot-toast';
+import { Bot, X } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import LoginScreen from './components/LoginScreen';
@@ -33,6 +34,8 @@ import RecruitmentAnalyticsScreen from './components/RecruitmentAnalyticsScreen'
 import AuditLogsScreen from './components/AuditLogsScreen';
 import ReportsScreen from './components/ReportsScreen';
 import UserManagementScreen from './components/UserManagementScreen';
+import RoleMasterScreen from './components/RoleMasterScreen';
+import AssistantChatPanel from './components/AssistantChatPanel';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DEFAULT_JOB } from './mock/candidatesData';
 import {
@@ -54,11 +57,55 @@ import {
   markNotificationRead,
   markAllNotificationsRead,
   getDailyTaskSummary,
-  dismissDailySummary
+  dismissDailySummary,
+  askHiringAssistant
 } from './services/api';
 import { composeJobDescriptionText } from './utils/jobFormat';
+import {
+  DRAFT_MODULES,
+  DRAFT_MUTATING_RESPONSE_TYPES,
+  DRAFT_LIFECYCLE_STATUSES,
+  MODULE_ADAPTERS,
+  createJobMasterDraftRecord,
+  createWorkflowDraftRecord,
+  createUniversalDraftRecord,
+  extractStructuredDraftsFromPayload,
+  hydrateDraftsFromConversationMessages,
+  validateIncomingJobMasterDraft,
+  validateModuleDraft,
+  loadPersistedAssistantDrafts,
+  savePersistedAssistantDrafts,
+  clearPersistedAssistantDrafts,
+  serializeActiveDraftForAssistant,
+  logDraftDiagnostic
+} from './utils/assistantDrafts';
 
 const keyOf = (c) => c && (c.dbId || c.id);
+
+export const SCREEN_TO_PATH = {
+  dashboard: '/dashboard',
+  analytics: '/analytics',
+  reports: '/reports',
+  'audit-logs': '/audit-logs',
+  upload: '/upload',
+  jobs: '/jobs',
+  workflows: '/workflows',
+  assignments: '/interview-assignments',
+  'my-interviews': '/my-interviews',
+  'feedback-review': '/feedback-review',
+  approvals: '/approvals',
+  'final-review': '/final-review',
+  assistant: '/assistant',
+  notifications: '/notifications',
+  'email-outbox': '/email-outbox',
+  'email-templates': '/email-templates',
+  'email-settings': '/email-settings',
+  users: '/users',
+  'role-master': '/role-master',
+  candidates: '/candidates',
+  shortlist: '/shortlist',
+  compare: '/compare'
+};
 
 const HEADER_META = {
   dashboard: {
@@ -148,6 +195,10 @@ const HEADER_META = {
   users: {
     title: 'User Management',
     subtitle: 'Manage user accounts, role assignments, permissions, and audit history.'
+  },
+  'role-master': {
+    title: 'User Role Master',
+    subtitle: 'Create and manage role templates, permission assignments, and role lifecycle.'
   }
 };
 
@@ -172,15 +223,23 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     hasPermission('manage_users');
   const canAccessAssistant =
     canManageCandidates ||
+    canManageJobs ||
     canViewAssignedInterviews ||
     canReviewFeedback ||
+    hasPermission('approve_candidates') ||
     hasPermission('approve_final_hiring') ||
     hasPermission('finalize_hiring') ||
     canManageWorkflows ||
-    hasPermission('manage_users');
+    hasPermission('manage_users') ||
+    hasPermission('view_reports') ||
+    hasPermission('manage_email_templates') ||
+    hasPermission('manage_permissions');
   const canManageEmail = hasPermission('manage_email_templates');
   const canManageSettings = hasPermission('manage_settings');
   const canManageUsers = hasPermission('manage_users');
+  const canManageRoleMaster =
+    (profileUser?.role || '').toLowerCase() === 'super_admin' &&
+    hasPermission('manage_permissions');
   const canViewAnalytics =
     hasPermission('view_reports') ||
     canManageCandidates ||
@@ -236,14 +295,20 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
                   ? defaultScreen
                   : initialScreen === 'users' && !canManageUsers
                     ? defaultScreen
-                    : initialScreen;
+                    : initialScreen === 'role-master' && !canManageRoleMaster
+                      ? defaultScreen
+                      : initialScreen;
 
+  const navigate = useNavigate();
+  const location = useLocation();
   const [activeScreen, setActiveScreen] = useState(resolvedInitialScreen);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false);
 
   const [jobData, setJobData] = useState({ ...DEFAULT_JOB, jobMasterId: null });
   const [jobMasters, setJobMasters] = useState([]);
   const [selectedJobMaster, setSelectedJobMaster] = useState(null);
+  const [activeInterviewRound, setActiveInterviewRound] = useState(null);
   const [candidates, setCandidates] = useState([]);
   const [shortlistCount, setShortlistCount] = useState(0);
   const [workflowsCount, setWorkflowsCount] = useState(0);
@@ -254,9 +319,19 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
   const [notificationsTab, setNotificationsTab] = useState('all');
   const [dailyBanner, setDailyBanner] = useState(null);
   const [workflowIntent, setWorkflowIntent] = useState({ jobMasterId: null, mode: null });
+  const [jobIntent, setJobIntent] = useState({ jobId: null });
+  const [assignmentsIntent, setAssignmentsIntent] = useState({ jobMasterId: null, jobTitle: '' });
+  const [assistantDrafts, setAssistantDrafts] = useState({
+    [DRAFT_MODULES.JOB_MASTERS]: null,
+    [DRAFT_MODULES.WORKFLOWS]: null
+  });
+  const [jobMasterFormDirty, setJobMasterFormDirty] = useState(false);
+  const [pendingDraftReplace, setPendingDraftReplace] = useState(null);
+  const handleViewProfileRef = useRef(null);
   const [usersCount, setUsersCount] = useState(0);
   const [uploadedFiles, setUploadedFiles] = useState([]);
   const [selectedCandidate, setSelectedCandidate] = useState(null);
+  const [activeReviewCandidate, setActiveReviewCandidate] = useState(null);
   const [profileInitialTab, setProfileInitialTab] = useState('evaluation');
   const [selectedForCompare, setSelectedForCompare] = useState([]);
 
@@ -273,6 +348,23 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     candidate: null,
     loading: false
   });
+
+  const navigateToScreen = useCallback(
+    (targetScreen) => {
+      if (!targetScreen) return;
+      logDraftDiagnostic('navigate_to_screen', {
+        targetScreen,
+        targetPath: SCREEN_TO_PATH[targetScreen] || null,
+        currentPath: location?.pathname || null
+      });
+      setActiveScreen(targetScreen);
+      const targetPath = SCREEN_TO_PATH[targetScreen];
+      if (targetPath && location?.pathname !== targetPath) {
+        navigate(targetPath);
+      }
+    },
+    [location?.pathname, navigate]
+  );
 
   useEffect(() => {
     setActiveScreen(resolvedInitialScreen);
@@ -292,6 +384,10 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     setNotificationsTab('all');
     setDailyBanner(null);
     setWorkflowIntent({ jobMasterId: null, mode: null });
+    setJobIntent({ jobId: null });
+    setAssignmentsIntent({ jobMasterId: null, jobTitle: '' });
+    setJobMasterFormDirty(false);
+    setPendingDraftReplace(null);
     setUsersCount(0);
     setUploadedFiles([]);
     setSelectedCandidate(null);
@@ -505,15 +601,611 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     setWorkflowIntent({ jobMasterId: null, mode: null });
   }, []);
 
+  const canModuleDraftBeAccessed = useCallback(
+    (modKey) => {
+      const adapter = MODULE_ADAPTERS[modKey];
+      if (!adapter) return true;
+      if (adapter.requiresSuperAdmin && !canManageRoleMaster) return false;
+      const reqs = adapter.requiredPermissions || [];
+      if (!reqs.length) return true;
+      return reqs.some((perm) => hasPermission(perm));
+    },
+    [canManageRoleMaster, hasPermission]
+  );
+
+  const updateAssistantDrafts = useCallback(
+    (updater) => {
+      setAssistantDrafts((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (userId) savePersistedAssistantDrafts(userId, next);
+        return next;
+      });
+    },
+    [userId]
+  );
+
+  const handleAssistantStructuredDraft = useCallback(
+    (reply) => {
+      if (!reply || !DRAFT_MUTATING_RESPONSE_TYPES.has(reply.response_type)) return;
+      const incoming = extractStructuredDraftsFromPayload(reply);
+      if (!incoming.length) return;
+
+      const hasJobDraft = incoming.some((d) => d.module === DRAFT_MODULES.JOB_MASTERS);
+      const hasWfDraft = incoming.some((d) => d.module === DRAFT_MODULES.WORKFLOWS);
+      const incomingJobSd = incoming.find((d) => d.module === DRAFT_MODULES.JOB_MASTERS) || null;
+      const incomingWfSd = incoming.find((d) => d.module === DRAFT_MODULES.WORKFLOWS) || null;
+
+      if (incomingJobSd) {
+        const check = validateIncomingJobMasterDraft(incomingJobSd);
+        if (!check.valid) {
+          logDraftDiagnostic('structured_draft_invalid', { reason: check.reason });
+          toast.error(check.reason);
+          return;
+        }
+      }
+
+      const existingJm = assistantDrafts[DRAFT_MODULES.JOB_MASTERS];
+      const hasUnsavedManualJobEdits = Boolean(
+        reply.response_type === 'structured_draft' &&
+          incomingJobSd &&
+          (existingJm?.hasManualEdits || (jobMasterFormDirty && activeScreen === 'jobs'))
+      );
+
+      if (hasUnsavedManualJobEdits) {
+        logDraftDiagnostic('pending_replace_confirm_prompt', {
+          existingDraftId: existingJm?.draftId || null,
+          incomingDraftId: incomingJobSd?.draft_id || null
+        });
+        if (incomingWfSd && canManageWorkflows) {
+          updateAssistantDrafts((prev) => ({
+            ...prev,
+            [DRAFT_MODULES.WORKFLOWS]: createWorkflowDraftRecord(
+              incomingWfSd,
+              prev[DRAFT_MODULES.WORKFLOWS],
+              jobMasters
+            )
+          }));
+        }
+        setPendingDraftReplace({
+          jobServerDraft: incomingJobSd,
+          workflowServerDraft: incomingWfSd,
+          navigateToJobs: activeScreen === 'jobs',
+          sourceLabel: incomingJobSd?.data?.job_title || 'Assistant Job Draft'
+        });
+        return;
+      }
+
+      updateAssistantDrafts((prev) => {
+        const next = { ...prev };
+        incoming.forEach((sd) => {
+          if (!sd.module || !canModuleDraftBeAccessed(sd.module)) return;
+          if (sd.module === DRAFT_MODULES.JOB_MASTERS) {
+            const sameDraftUpdate =
+              Boolean(prev[DRAFT_MODULES.JOB_MASTERS]?.draftId) &&
+              prev[DRAFT_MODULES.JOB_MASTERS]?.draftId === sd.draft_id;
+            const alreadyApplied =
+              Boolean(prev[DRAFT_MODULES.JOB_MASTERS]?.appliedToForm) ||
+              reply.response_type === 'draft_update' ||
+              activeScreen === 'jobs';
+            next[DRAFT_MODULES.JOB_MASTERS] = createJobMasterDraftRecord(
+              sd,
+              sameDraftUpdate ? prev[DRAFT_MODULES.JOB_MASTERS] : null,
+              alreadyApplied
+            );
+          } else if (sd.module === DRAFT_MODULES.WORKFLOWS) {
+            next[DRAFT_MODULES.WORKFLOWS] = createWorkflowDraftRecord(
+              sd,
+              prev[DRAFT_MODULES.WORKFLOWS],
+              jobMasters
+            );
+          } else {
+            const targetSc = sd.target_screen || MODULE_ADAPTERS[sd.module]?.targetScreen;
+            const applyNow =
+              Boolean(prev[sd.module]?.appliedToForm) ||
+              reply.response_type === 'draft_update' ||
+              activeScreen === targetSc;
+            next[sd.module] = createUniversalDraftRecord(
+              sd,
+              prev[sd.module]?.draftId === sd.draft_id ? prev[sd.module] : null,
+              applyNow,
+              jobMasters
+            );
+          }
+        });
+        return next;
+      });
+
+      if (hasWfDraft && !hasJobDraft && canManageWorkflows) {
+        navigateToScreen('workflows');
+        if (reply.response_type === 'structured_draft') {
+          setAssistantDrawerOpen(true);
+          toast.success('Workflow draft populated in Workflow Builder (Draft – Not Saved).');
+        } else {
+          toast.success('Updated Workflow Builder draft.');
+        }
+      } else if (reply.response_type === 'draft_update') {
+        const updatedMod = incoming[0]?.module;
+        const lbl = MODULE_ADAPTERS[updatedMod]?.label || updatedMod || 'Module';
+        toast.success(`Updated ${lbl} draft.`);
+      }
+    },
+    [
+      assistantDrafts,
+      jobMasterFormDirty,
+      canModuleDraftBeAccessed,
+      canManageWorkflows,
+      jobMasters,
+      activeScreen,
+      navigateToScreen,
+      updateAssistantDrafts
+    ]
+  );
+
+  const handleHistoryDraftsHydrated = useCallback(
+    (messages) => {
+      updateAssistantDrafts((prev) => {
+        const hydrated = hydrateDraftsFromConversationMessages(messages, prev, jobMasters);
+        return hydrated || prev;
+      });
+    },
+    [jobMasters, updateAssistantDrafts]
+  );
+
+  const applyJobDraftRecordAndOpen = useCallback(
+    (jobServerOrRecord, extraWfServer = null) => {
+      if (!canManageJobs) {
+        toast.error('You do not have permission to manage Job Master.');
+        return false;
+      }
+      const validationCheck = validateIncomingJobMasterDraft(jobServerOrRecord);
+      if (!validationCheck.valid) {
+        logDraftDiagnostic('apply_job_draft_rejected', { reason: validationCheck.reason });
+        toast.error(validationCheck.reason);
+        return false;
+      }
+
+      const isAlreadyRecord =
+        Boolean(jobServerOrRecord?.draftId) &&
+        jobServerOrRecord?.module === DRAFT_MODULES.JOB_MASTERS &&
+        !jobServerOrRecord?.draft_id;
+
+      let appliedDraftId = null;
+      updateAssistantDrafts((prev) => {
+        const prevJm = prev[DRAFT_MODULES.JOB_MASTERS];
+        const nextJm = isAlreadyRecord
+          ? {
+              ...jobServerOrRecord,
+              appliedToForm: true,
+              status: jobServerOrRecord.hasManualEdits
+                ? DRAFT_LIFECYCLE_STATUSES.EDITED
+                : DRAFT_LIFECYCLE_STATUSES.APPLIED,
+              assistantRevision: (jobServerOrRecord.assistantRevision || 0) + 1
+            }
+          : createJobMasterDraftRecord(
+              jobServerOrRecord,
+              prevJm?.draftId === jobServerOrRecord?.draft_id ? prevJm : null,
+              true
+            );
+        appliedDraftId = nextJm.draftId;
+        const next = {
+          ...prev,
+          [DRAFT_MODULES.JOB_MASTERS]: nextJm
+        };
+        if (extraWfServer && canManageWorkflows && !prev[DRAFT_MODULES.WORKFLOWS]) {
+          next[DRAFT_MODULES.WORKFLOWS] = createWorkflowDraftRecord(extraWfServer, null, jobMasters);
+        }
+        return next;
+      });
+
+      logDraftDiagnostic('apply_job_draft_success', {
+        draftId: appliedDraftId,
+        screen: 'jobs',
+        module: DRAFT_MODULES.JOB_MASTERS
+      });
+      setJobIntent({ jobId: null });
+      navigateToScreen('jobs');
+      toast.success('Draft successfully applied. Please review and edit the job details before saving.');
+      return true;
+    },
+    [canManageJobs, canManageWorkflows, jobMasters, navigateToScreen, updateAssistantDrafts]
+  );
+
+  const handleAssistantNavigateScreen = useCallback(
+    (screen, candidateId = null, navMeta = null) => {
+      const sourceDrafts = extractStructuredDraftsFromPayload(navMeta?.sourceStructured);
+      const sourceJobSd = sourceDrafts.find((d) => d.module === DRAFT_MODULES.JOB_MASTERS) || null;
+      const sourceWfSd = sourceDrafts.find((d) => d.module === DRAFT_MODULES.WORKFLOWS) || null;
+
+      if (
+        navMeta?.action === 'apply_universal_draft' &&
+        navMeta?.module &&
+        navMeta.module !== DRAFT_MODULES.JOB_MASTERS
+      ) {
+        const targetMod = navMeta.module;
+        if (!canModuleDraftBeAccessed(targetMod)) {
+          toast.error(`You do not have permission to access ${MODULE_ADAPTERS[targetMod]?.label || targetMod}.`);
+          return false;
+        }
+        const sourceModSd = sourceDrafts.find((d) => d.module === targetMod) || null;
+        const candidateModDraft = sourceModSd || assistantDrafts[targetMod];
+        const check = validateModuleDraft(targetMod, candidateModDraft);
+        if (!check.valid) {
+          logDraftDiagnostic('apply_universal_draft_invalid', {
+            targetMod,
+            reason: check.reason
+          });
+          toast.error(check.reason || 'Could not apply assistant draft: draft data is unavailable.');
+          return false;
+        }
+        const isRecord = Boolean(candidateModDraft?.draftId) && !candidateModDraft?.draft_id;
+        updateAssistantDrafts((prev) => ({
+          ...prev,
+          [targetMod]: isRecord
+            ? {
+                ...candidateModDraft,
+                appliedToForm: true,
+                source: candidateModDraft.source || 'assistant',
+                lastModifiedBy: 'assistant',
+                updatedAt: new Date().toISOString(),
+                status: DRAFT_LIFECYCLE_STATUSES.APPLIED,
+                assistantRevision: (candidateModDraft.assistantRevision || 0) + 1
+              }
+            : createUniversalDraftRecord(
+                candidateModDraft,
+                prev[targetMod]?.draftId === candidateModDraft?.draft_id ? prev[targetMod] : null,
+                true,
+                jobMasters
+              )
+        }));
+
+        if (targetMod === DRAFT_MODULES.RESUME_SCREENING) {
+          const rsData = candidateModDraft.data || {};
+          const jmMatch = rsData.jobMasterId
+            ? jobMasters.find((j) => Number(j.id) === Number(rsData.jobMasterId)) || null
+            : null;
+          setSelectedJobMaster(jmMatch);
+          setJobData({
+            title: rsData.title || jmMatch?.job_title || '',
+            description: rsData.description || '',
+            jobMasterId: rsData.jobMasterId || null
+          });
+        }
+
+        const destScreen = screen || candidateModDraft.target_screen || candidateModDraft.targetScreen || MODULE_ADAPTERS[targetMod]?.targetScreen;
+        logDraftDiagnostic('apply_universal_draft_success', {
+          module: targetMod,
+          destScreen,
+          draftId: candidateModDraft?.draft_id || candidateModDraft?.draftId || null
+        });
+        if (destScreen) navigateToScreen(destScreen);
+        const modLabel = MODULE_ADAPTERS[targetMod]?.label || targetMod;
+        toast.success(`Draft successfully applied to ${modLabel}. Review and edit before saving.`);
+        return true;
+      }
+
+      const isApplyJobRequest =
+        navMeta?.action === 'apply_job_draft' ||
+        (navMeta?.action === 'apply_universal_draft' && navMeta?.module === DRAFT_MODULES.JOB_MASTERS) ||
+        (screen === 'jobs' &&
+          !navMeta?.job_master_id &&
+          Boolean(sourceJobSd || assistantDrafts[DRAFT_MODULES.JOB_MASTERS]));
+
+      if (isApplyJobRequest) {
+        if (!canManageJobs) {
+          toast.error('You do not have permission to manage Job Master.');
+          return false;
+        }
+        const existingJm = assistantDrafts[DRAFT_MODULES.JOB_MASTERS];
+        const candidateDraft = sourceJobSd || existingJm;
+        const check = validateIncomingJobMasterDraft(candidateDraft);
+        if (!check.valid) {
+          logDraftDiagnostic('apply_job_draft_missing', {
+            action: navMeta?.action || 'jobs',
+            hasSource: Boolean(sourceJobSd),
+            hasState: Boolean(existingJm)
+          });
+          toast.error(check.reason || 'Could not apply assistant draft: draft data is unavailable.');
+          return false;
+        }
+
+        const incomingId = sourceJobSd?.draft_id || existingJm?.draftId || null;
+        const isSameEditedDraft =
+          Boolean(existingJm?.hasManualEdits) &&
+          Boolean(existingJm?.appliedToForm) &&
+          (!incomingId || existingJm?.draftId === incomingId);
+
+        if (isSameEditedDraft) {
+          setJobIntent({ jobId: null });
+          navigateToScreen('jobs');
+          if (sourceWfSd && canManageWorkflows && !assistantDrafts[DRAFT_MODULES.WORKFLOWS]) {
+            updateAssistantDrafts((prev) => ({
+              ...prev,
+              [DRAFT_MODULES.WORKFLOWS]: createWorkflowDraftRecord(sourceWfSd, null, jobMasters)
+            }));
+          }
+          toast.success('Opened your edited Job Master draft (Draft – Not Saved).');
+          return true;
+        }
+
+        const hasUnsavedManual = Boolean(
+          existingJm?.hasManualEdits || (jobMasterFormDirty && activeScreen === 'jobs')
+        );
+        if (hasUnsavedManual) {
+          setPendingDraftReplace({
+            jobServerDraft: sourceJobSd || null,
+            jobDraftRecord: !sourceJobSd ? candidateDraft : null,
+            workflowServerDraft: sourceWfSd || null,
+            navigateToJobs: true,
+            sourceLabel:
+              sourceJobSd?.data?.job_title || candidateDraft?.data?.job_title || 'Assistant Job Draft'
+          });
+          return true;
+        }
+
+        return applyJobDraftRecordAndOpen(candidateDraft, sourceWfSd);
+      }
+
+      if (navMeta?.action === 'apply_workflow_draft' && canManageWorkflows) {
+        if (sourceWfSd) {
+          updateAssistantDrafts((prev) => ({
+            ...prev,
+            [DRAFT_MODULES.WORKFLOWS]: createWorkflowDraftRecord(
+              sourceWfSd,
+              prev[DRAFT_MODULES.WORKFLOWS],
+              jobMasters
+            ),
+            ...(sourceJobSd && !prev[DRAFT_MODULES.JOB_MASTERS] && canManageJobs
+              ? { [DRAFT_MODULES.JOB_MASTERS]: createJobMasterDraftRecord(sourceJobSd, null, false) }
+              : {})
+          }));
+        }
+        navigateToScreen('workflows');
+        return true;
+      }
+
+      if (screen === 'candidates' && candidateId) {
+        if (handleViewProfileRef.current) handleViewProfileRef.current({ dbId: candidateId });
+        return true;
+      }
+      if (screen === 'jobs' && navMeta?.job_master_id) {
+        setJobIntent({ jobId: navMeta.job_master_id });
+        navigateToScreen('jobs');
+        return true;
+      }
+      if (screen === 'assignments') {
+        setAssignmentsIntent({
+          jobMasterId: navMeta?.job_master_id || null,
+          jobTitle: navMeta?.job_title || ''
+        });
+        navigateToScreen('assignments');
+        return true;
+      }
+      if (screen) {
+        navigateToScreen(screen);
+      }
+      return true;
+    },
+    [
+      activeScreen,
+      applyJobDraftRecordAndOpen,
+      assistantDrafts,
+      canManageJobs,
+      canManageWorkflows,
+      canModuleDraftBeAccessed,
+      jobMasterFormDirty,
+      jobMasters,
+      navigateToScreen,
+      updateAssistantDrafts
+    ]
+  );
+
+  const handleModuleDraftChange = useCallback(
+    (modKey, nextFormData, options = {}) => {
+      updateAssistantDrafts((prev) => {
+        const curr = prev[modKey];
+        const differentRound = Boolean(
+          curr?.data?.round_id &&
+            nextFormData?.round_id &&
+            Number(curr.data.round_id) !== Number(nextFormData.round_id)
+        );
+        if (!curr || differentRound) {
+          if (!options?.createIfMissing) return prev;
+          const seedSource = options.source || 'manual_seed';
+          return {
+            ...prev,
+            [modKey]: createUniversalDraftRecord(
+              {
+                draft_id: options.draftId || `draft-${modKey}-local-${Date.now().toString(36)}`,
+                module: modKey,
+                target_screen: MODULE_ADAPTERS[modKey]?.targetScreen || 'my-interviews',
+                status: DRAFT_LIFECYCLE_STATUSES.EDITED,
+                source: seedSource,
+                lastModifiedBy: seedSource === 'conduct_transfer' ? 'conduct_transfer' : 'user',
+                data: nextFormData
+              },
+              null,
+              true,
+              jobMasters
+            )
+          };
+        }
+        return {
+          ...prev,
+          [modKey]: {
+            ...curr,
+            hasManualEdits: true,
+            status: DRAFT_LIFECYCLE_STATUSES.EDITED,
+            lastModifiedBy: 'user',
+            updatedAt: new Date().toISOString(),
+            data: nextFormData
+          }
+        };
+      });
+    },
+    [jobMasters, updateAssistantDrafts]
+  );
+
+  const handleDiscardModuleDraft = useCallback(
+    (modKey) => {
+      updateAssistantDrafts((prev) => ({ ...prev, [modKey]: null }));
+      const lbl = MODULE_ADAPTERS[modKey]?.label || modKey;
+      toast.success(`Discarded unsaved ${lbl} draft.`);
+    },
+    [updateAssistantDrafts]
+  );
+
+  const handleModuleDraftSaved = useCallback(
+    (modKey) => {
+      updateAssistantDrafts((prev) => ({ ...prev, [modKey]: null }));
+    },
+    [updateAssistantDrafts]
+  );
+
+  const handleJobMasterDraftChange = useCallback(
+    (nextFormData) => {
+      updateAssistantDrafts((prev) => {
+        const curr = prev[DRAFT_MODULES.JOB_MASTERS];
+        if (!curr) return prev;
+        return {
+          ...prev,
+          [DRAFT_MODULES.JOB_MASTERS]: {
+            ...curr,
+            hasManualEdits: true,
+            lastModifiedBy: 'user',
+            updatedAt: new Date().toISOString(),
+            data: nextFormData
+          }
+        };
+      });
+    },
+    [updateAssistantDrafts]
+  );
+
+  const handleDiscardJobMasterDraft = useCallback(() => {
+    setJobMasterFormDirty(false);
+    updateAssistantDrafts((prev) => ({ ...prev, [DRAFT_MODULES.JOB_MASTERS]: null }));
+    toast.success('Discarded unsaved Job Master draft.');
+  }, [updateAssistantDrafts]);
+
+  const handleJobMasterDraftSaved = useCallback(
+    (savedJob) => {
+      if (savedJob?.id) {
+        setSelectedJobMaster(savedJob);
+      }
+      setJobMasterFormDirty(false);
+      updateAssistantDrafts((prev) => {
+        const next = { ...prev, [DRAFT_MODULES.JOB_MASTERS]: null };
+        if (prev[DRAFT_MODULES.WORKFLOWS] && savedJob?.id) {
+          next[DRAFT_MODULES.WORKFLOWS] = {
+            ...prev[DRAFT_MODULES.WORKFLOWS],
+            jobMasterId: savedJob.id,
+            jobTitle: savedJob.job_title,
+            assistantRevision: (prev[DRAFT_MODULES.WORKFLOWS].assistantRevision || 0) + 1,
+            data: {
+              ...prev[DRAFT_MODULES.WORKFLOWS].data,
+              job_master_id: String(savedJob.id)
+            }
+          };
+        }
+        return next;
+      });
+    },
+    [updateAssistantDrafts]
+  );
+
+  const handleWorkflowDraftChange = useCallback(
+    (nextFormData) => {
+      updateAssistantDrafts((prev) => {
+        const curr = prev[DRAFT_MODULES.WORKFLOWS];
+        if (!curr) return prev;
+        const nextJobId = nextFormData.job_master_id ? Number(nextFormData.job_master_id) : null;
+        return {
+          ...prev,
+          [DRAFT_MODULES.WORKFLOWS]: {
+            ...curr,
+            jobMasterId: nextJobId,
+            hasManualEdits: true,
+            lastModifiedBy: 'user',
+            updatedAt: new Date().toISOString(),
+            data: nextFormData
+          }
+        };
+      });
+    },
+    [updateAssistantDrafts]
+  );
+
+  const handleDiscardWorkflowDraft = useCallback(() => {
+    updateAssistantDrafts((prev) => ({ ...prev, [DRAFT_MODULES.WORKFLOWS]: null }));
+    toast.success('Discarded unsaved workflow draft.');
+  }, [updateAssistantDrafts]);
+
+  const handleWorkflowDraftSaved = useCallback(() => {
+    updateAssistantDrafts((prev) => ({ ...prev, [DRAFT_MODULES.WORKFLOWS]: null }));
+  }, [updateAssistantDrafts]);
+
+  const handleRegenerateWorkflowDraftPart = useCallback(
+    async ({ type, roundIndex = null, formData }) => {
+      if (!canManageWorkflows || !formData) return;
+      const existingWf = assistantDrafts[DRAFT_MODULES.WORKFLOWS];
+      const baseDraft = existingWf || {
+        draftId: `draft-wf-local-${Date.now().toString(36)}`,
+        module: DRAFT_MODULES.WORKFLOWS,
+        targetScreen: 'workflows',
+        mode: 'create',
+        jobMasterId: formData.job_master_id ? Number(formData.job_master_id) : null,
+        jobTitle:
+          jobMasters.find((j) => Number(j.id) === Number(formData.job_master_id))?.job_title || '',
+        data: formData
+      };
+      const activeForApi = serializeActiveDraftForAssistant({ ...baseDraft, data: formData });
+      const questionText =
+        type === 'round' && roundIndex !== null
+          ? `Regenerate Round ${roundIndex + 1}`
+          : 'Regenerate the complete workflow';
+      const reply = await askHiringAssistant({
+        question: questionText,
+        screen: 'workflows',
+        job_master_id: formData.job_master_id ? Number(formData.job_master_id) : null,
+        input_mode: 'text',
+        active_draft: activeForApi,
+        active_drafts: { [DRAFT_MODULES.WORKFLOWS]: activeForApi }
+      });
+      if (reply?.structured_draft) {
+        handleAssistantStructuredDraft({ ...reply, response_type: 'draft_update' });
+      } else if (reply?.answer_text) {
+        toast(reply.answer_text);
+      }
+    },
+    [assistantDrafts, canManageWorkflows, handleAssistantStructuredDraft, jobMasters]
+  );
+
   useEffect(() => {
     resetWorkspaceState();
     if (userId) {
+      const persisted = loadPersistedAssistantDrafts(userId);
+      setAssistantDrafts(
+        persisted || {
+          [DRAFT_MODULES.JOB_MASTERS]: null,
+          [DRAFT_MODULES.WORKFLOWS]: null
+        }
+      );
       loadWorkspaceData();
+    } else {
+      setAssistantDrafts({
+        [DRAFT_MODULES.JOB_MASTERS]: null,
+        [DRAFT_MODULES.WORKFLOWS]: null
+      });
     }
   }, [userId, profileUser?.role, resetWorkspaceState, loadWorkspaceData]);
 
   const handleLogout = async () => {
     setMobileMenuOpen(false);
+    if (userId) clearPersistedAssistantDrafts(userId);
+    setAssistantDrafts({
+      [DRAFT_MODULES.JOB_MASTERS]: null,
+      [DRAFT_MODULES.WORKFLOWS]: null
+    });
     resetWorkspaceState();
     await signOut();
     toast.success('Signed out successfully.');
@@ -560,6 +1252,7 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     }
     setActiveScreen('profile');
   };
+  handleViewProfileRef.current = handleViewProfile;
 
   const handleCompare = (candidatesToCompare) => {
     if (candidatesToCompare.length === 2) {
@@ -718,7 +1411,7 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
     <div className="flex min-h-screen bg-slate-50 font-sans antialiased text-slate-800">
       <Sidebar
         activeScreen={activeScreen}
-        setActiveScreen={setActiveScreen}
+        setActiveScreen={navigateToScreen}
         candidatesCount={candidates.length}
         shortlistCount={shortlistCount}
         jobMastersCount={jobMasters.filter((j) => j.status === 'active').length}
@@ -771,6 +1464,8 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               setActiveScreen('notifications');
             }
           }}
+          showAssistantButton={canAccessAssistant && activeScreen !== 'assistant'}
+          onOpenAssistant={() => setAssistantDrawerOpen(true)}
         />
 
         <main className="flex-1 pb-12">
@@ -846,6 +1541,7 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
 
           {activeScreen === 'analytics' && canViewAnalytics && (
             <RecruitmentAnalyticsScreen
+              assistantDraft={assistantDrafts[DRAFT_MODULES.ANALYTICS_REPORTS]}
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
             />
           )}
@@ -864,6 +1560,8 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               onAnalyze={handleAnalysisComplete}
               backendOnline={backendOnline}
               onRetryConnection={refreshLlmStatus}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.RESUME_SCREENING]}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.RESUME_SCREENING)}
             />
           )}
 
@@ -876,6 +1574,18 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               onUseInScreening={canManageCandidates ? handleSelectJobMaster : null}
               onOpenWorkflows={handleOpenWorkflows}
               onWorkflowChanged={handleWorkflowChanged}
+              assistantJobDraft={assistantDrafts[DRAFT_MODULES.JOB_MASTERS]}
+              assistantWorkflowDraft={assistantDrafts[DRAFT_MODULES.WORKFLOWS]}
+              onApplyAssistantJobDraft={() =>
+                applyJobDraftRecordAndOpen(assistantDrafts[DRAFT_MODULES.JOB_MASTERS])
+              }
+              onAssistantJobDraftChange={handleJobMasterDraftChange}
+              onManualFormDirtyChange={setJobMasterFormDirty}
+              onDiscardAssistantJobDraft={handleDiscardJobMasterDraft}
+              onAssistantJobDraftSaved={handleJobMasterDraftSaved}
+              onOpenAssistant={canAccessAssistant ? () => setAssistantDrawerOpen(true) : null}
+              focusedJobId={jobIntent.jobId}
+              onClearFocusedJob={() => setJobIntent({ jobId: null })}
             />
           )}
 
@@ -886,6 +1596,12 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               initialMode={workflowIntent.mode}
               onClearInitialIntent={handleClearWorkflowIntent}
               onWorkflowChanged={handleWorkflowChanged}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.WORKFLOWS]}
+              onAssistantDraftChange={handleWorkflowDraftChange}
+              onDiscardAssistantDraft={handleDiscardWorkflowDraft}
+              onAssistantDraftSaved={handleWorkflowDraftSaved}
+              onRegenerateDraftPart={handleRegenerateWorkflowDraftPart}
+              onOpenAssistant={canAccessAssistant ? () => setAssistantDrawerOpen(true) : null}
             />
           )}
 
@@ -916,6 +1632,7 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
           {activeScreen === 'profile' && (
             <CandidateProfileScreen
               candidate={selectedCandidate}
+              currentUser={profileUser}
               initialTab={profileInitialTab}
               jobData={jobData}
               canManageCandidates={canManageCandidates}
@@ -953,13 +1670,25 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onViewEvaluation={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onShortlistChanged={refreshShortlistSummary}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.SHORTLIST]}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.SHORTLIST)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.SHORTLIST)}
             />
           )}
 
           {activeScreen === 'assignments' && canManageWorkflows && (
             <InterviewAssignmentsScreen
+              jobMasters={jobMasters}
+              initialJobMasterId={assignmentsIntent.jobMasterId}
+              initialJobTitle={assignmentsIntent.jobTitle}
+              onClearInitialIntent={() => setAssignmentsIntent({ jobMasterId: null, jobTitle: '' })}
+              onNavigateScreen={(screen) => screen && setActiveScreen(screen)}
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onActivityChanged={refreshNotificationsAndCounts}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.INTERVIEW_ASSIGNMENTS]}
+              onAssistantDraftChange={(d) => handleModuleDraftChange(DRAFT_MODULES.INTERVIEW_ASSIGNMENTS, d)}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.INTERVIEW_ASSIGNMENTS)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.INTERVIEW_ASSIGNMENTS)}
             />
           )}
 
@@ -972,11 +1701,21 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onActivityChanged={refreshNotificationsAndCounts}
+              assistantQuestionsDraft={assistantDrafts[DRAFT_MODULES.INTERVIEW_QUESTIONS]}
+              assistantConductDraft={assistantDrafts[DRAFT_MODULES.CONDUCT_INTERVIEW]}
+              assistantFeedbackDraft={assistantDrafts[DRAFT_MODULES.INTERVIEW_FEEDBACK]}
+              onAssistantDraftChange={handleModuleDraftChange}
+              onAssistantDraftReceived={handleAssistantStructuredDraft}
+              onDiscardAssistantDraft={handleDiscardModuleDraft}
+              onAssistantDraftSaved={handleModuleDraftSaved}
+              onSelectedRoundChange={setActiveInterviewRound}
+              onOpenAssistant={canAccessAssistant ? () => setAssistantDrawerOpen(true) : null}
             />
           )}
 
           {activeScreen === 'feedback-review' && canReviewFeedback && (
             <InterviewFeedbackReviewScreen
+              currentUser={profileUser}
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onActivityChanged={refreshNotificationsAndCounts}
             />
@@ -988,6 +1727,9 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               onViewCandidate={(candidateId) => handleViewProfile({ dbId: candidateId })}
               onOpenAssignments={() => setActiveScreen('assignments')}
               onActivityChanged={refreshNotificationsAndCounts}
+              onSelectedCandidateChange={setActiveReviewCandidate}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.APPROVAL_CENTER]}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.APPROVAL_CENTER)}
             />
           )}
 
@@ -996,6 +1738,11 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
               currentUser={profileUser}
               onOpenAssignments={() => setActiveScreen('assignments')}
               onActivityChanged={refreshNotificationsAndCounts}
+              onSelectedCandidateChange={setActiveReviewCandidate}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.FINAL_HIRING_REVIEW]}
+              onAssistantDraftChange={(d) => handleModuleDraftChange(DRAFT_MODULES.FINAL_HIRING_REVIEW, d)}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.FINAL_HIRING_REVIEW)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.FINAL_HIRING_REVIEW)}
             />
           )}
 
@@ -1003,13 +1750,36 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
             <HiringAssistantScreen
               currentUser={profileUser}
               candidates={candidates}
-              onNavigateScreen={(screen, candId) => {
-                if (screen === 'candidates' && candId) {
-                  handleViewProfile({ dbId: candId });
-                } else if (screen) {
-                  setActiveScreen(screen);
-                }
+              activeDraft={
+                assistantDrafts[DRAFT_MODULES.JOB_MASTERS] ||
+                assistantDrafts[DRAFT_MODULES.WORKFLOWS] ||
+                Object.values(assistantDrafts).find(Boolean) ||
+                null
+              }
+              activeDrafts={assistantDrafts}
+              onDraftReceived={handleAssistantStructuredDraft}
+              onHistoryDraftsHydrated={handleHistoryDraftsHydrated}
+              pageContext={{
+                screen: activeScreen,
+                roundId: activeInterviewRound?.id || null,
+                jobMasterId:
+                  selectedJobMaster?.id ||
+                  jobData?.jobMasterId ||
+                  activeInterviewRound?.job_master_id ||
+                  null,
+                jobTitle:
+                  selectedJobMaster?.job_title ||
+                  jobData?.title ||
+                  activeInterviewRound?.job_title ||
+                  null,
+                candidateId: selectedCandidate
+                  ? selectedCandidate.dbId || selectedCandidate.id
+                  : activeInterviewRound?.candidate_id || null,
+                candidateName: selectedCandidate
+                  ? selectedCandidate.name
+                  : activeInterviewRound?.candidate_name || null
               }}
+              onNavigateScreen={handleAssistantNavigateScreen}
               onActivityChanged={refreshNotificationsAndCounts}
             />
           )}
@@ -1030,7 +1800,12 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
           )}
 
           {activeScreen === 'email-outbox' && canManageEmail && (
-            <EmailOutboxScreen />
+            <EmailOutboxScreen
+              assistantDraft={assistantDrafts[DRAFT_MODULES.EMAIL_COMMUNICATION]}
+              onAssistantDraftChange={(d) => handleModuleDraftChange(DRAFT_MODULES.EMAIL_COMMUNICATION, d)}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.EMAIL_COMMUNICATION)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.EMAIL_COMMUNICATION)}
+            />
           )}
 
           {activeScreen === 'email-templates' && canManageEmail && (
@@ -1042,7 +1817,11 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
           )}
 
           {activeScreen === 'reports' && canViewReports && (
-            <ReportsScreen currentUser={profileUser} />
+            <ReportsScreen
+              currentUser={profileUser}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.ANALYTICS_REPORTS]}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.ANALYTICS_REPORTS)}
+            />
           )}
 
           {activeScreen === 'audit-logs' && canViewAuditLogs && (
@@ -1068,6 +1847,19 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
             <UserManagementScreen
               currentUser={profileUser}
               onUsersCountChange={setUsersCount}
+              assistantDraft={assistantDrafts[DRAFT_MODULES.USER_MANAGEMENT]}
+              onAssistantDraftChange={(d) => handleModuleDraftChange(DRAFT_MODULES.USER_MANAGEMENT, d)}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.USER_MANAGEMENT)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.USER_MANAGEMENT)}
+            />
+          )}
+
+          {activeScreen === 'role-master' && canManageRoleMaster && (
+            <RoleMasterScreen
+              assistantDraft={assistantDrafts[DRAFT_MODULES.ROLE_MASTER]}
+              onAssistantDraftChange={(d) => handleModuleDraftChange(DRAFT_MODULES.ROLE_MASTER, d)}
+              onDiscardAssistantDraft={() => handleDiscardModuleDraft(DRAFT_MODULES.ROLE_MASTER)}
+              onAssistantDraftSaved={() => handleModuleDraftSaved(DRAFT_MODULES.ROLE_MASTER)}
             />
           )}
         </main>
@@ -1090,6 +1882,139 @@ function ProofHireWorkspace({ initialScreen = 'auto' }) {
         onConfirm={handleConfirmDelete}
         onCancel={closeConfirmModal}
       />
+
+      <ConfirmModal
+        open={Boolean(pendingDraftReplace)}
+        title={`Replace unsaved manual edits with "${pendingDraftReplace?.sourceLabel || 'Assistant Draft'}"?`}
+        description="Your open Job Master form has unsaved manual edits. Confirm to replace them with the Assistant-prepared draft, or Cancel to keep your manual edits intact."
+        confirmLabel="Replace With Assistant Draft"
+        destructive={false}
+        onConfirm={() => {
+          const pending = pendingDraftReplace;
+          setPendingDraftReplace(null);
+          if (!pending) return;
+          setJobMasterFormDirty(false);
+          const payloadToApply = pending.jobServerDraft || pending.jobDraftRecord;
+          applyJobDraftRecordAndOpen(payloadToApply, pending.workflowServerDraft);
+        }}
+        onCancel={() => setPendingDraftReplace(null)}
+      />
+
+      {assistantDrawerOpen && canAccessAssistant && (
+        <div
+          className="fixed inset-0 z-[60] flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Hiring Workflow Assistant Drawer"
+        >
+          <div className="w-full max-w-xl h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bot className="w-4 h-4 text-blue-600 flex-shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-slate-900 truncate">Hiring Workflow Assistant</div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    Contextual chat &amp; voice support for {HEADER_META[activeScreen]?.title || activeScreen}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssistantDrawerOpen(false);
+                    navigateToScreen('assistant');
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] font-semibold text-blue-600 hover:bg-blue-50"
+                >
+                  Open Full Assistant
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAssistantDrawerOpen(false)}
+                  aria-label="Close Assistant Drawer"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <AssistantChatPanel
+                currentUser={profileUser}
+                candidates={candidates}
+                compact
+                activeDraft={
+                  activeScreen === 'role-master'
+                    ? assistantDrafts[DRAFT_MODULES.ROLE_MASTER]
+                    : activeScreen === 'users'
+                      ? assistantDrafts[DRAFT_MODULES.USER_MANAGEMENT]
+                      : activeScreen === 'assignments'
+                        ? assistantDrafts[DRAFT_MODULES.INTERVIEW_ASSIGNMENTS]
+                        : activeScreen === 'email-outbox'
+                          ? assistantDrafts[DRAFT_MODULES.EMAIL_COMMUNICATION]
+                          : activeScreen === 'final-review'
+                            ? assistantDrafts[DRAFT_MODULES.FINAL_HIRING_REVIEW]
+                            : activeScreen === 'my-interviews'
+                              ? assistantDrafts[DRAFT_MODULES.CONDUCT_INTERVIEW] ||
+                                assistantDrafts[DRAFT_MODULES.INTERVIEW_QUESTIONS] ||
+                                assistantDrafts[DRAFT_MODULES.INTERVIEW_FEEDBACK]
+                              : activeScreen === 'shortlist'
+                                ? assistantDrafts[DRAFT_MODULES.SHORTLIST]
+                                : activeScreen === 'jobs'
+                                  ? assistantDrafts[DRAFT_MODULES.JOB_MASTERS] || assistantDrafts[DRAFT_MODULES.WORKFLOWS]
+                                  : assistantDrafts[DRAFT_MODULES.WORKFLOWS] ||
+                                    assistantDrafts[DRAFT_MODULES.JOB_MASTERS] ||
+                                    Object.values(assistantDrafts).find(Boolean) ||
+                                    null
+                }
+                activeDrafts={assistantDrafts}
+                onDraftReceived={handleAssistantStructuredDraft}
+                onHistoryDraftsHydrated={handleHistoryDraftsHydrated}
+                pageContext={{
+                  screen: activeScreen,
+                  roundId:
+                    activeScreen === 'my-interviews' && activeInterviewRound?.id
+                      ? activeInterviewRound.id
+                      : null,
+                  jobMasterId:
+                    (activeScreen === 'my-interviews' && activeInterviewRound?.job_master_id) ||
+                    assistantDrafts[DRAFT_MODULES.WORKFLOWS]?.jobMasterId ||
+                    selectedCandidate?.jobMasterId ||
+                    selectedJobMaster?.id ||
+                    jobData?.jobMasterId ||
+                    null,
+                  jobTitle:
+                    (activeScreen === 'my-interviews' && activeInterviewRound?.job_title) ||
+                    selectedCandidate?.job?.title ||
+                    selectedJobMaster?.job_title ||
+                    jobData?.title ||
+                    null,
+                  candidateId:
+                    activeScreen === 'profile' && selectedCandidate
+                      ? selectedCandidate.dbId || selectedCandidate.id
+                      : activeScreen === 'my-interviews' && activeInterviewRound?.candidate_id
+                        ? activeInterviewRound.candidate_id
+                        : ['final-review', 'approvals', 'feedback-review'].includes(activeScreen) && activeReviewCandidate?.id
+                          ? activeReviewCandidate.id
+                          : null,
+                  candidateName:
+                    activeScreen === 'profile' && selectedCandidate
+                      ? selectedCandidate.name
+                      : activeScreen === 'my-interviews' && activeInterviewRound?.candidate_name
+                        ? activeInterviewRound.candidate_name
+                        : ['final-review', 'approvals', 'feedback-review'].includes(activeScreen) && activeReviewCandidate?.name
+                          ? activeReviewCandidate.name
+                          : null
+                }}
+                onNavigateScreen={handleAssistantNavigateScreen}
+                onCloseDrawer={() => setAssistantDrawerOpen(false)}
+                onActivityLogged={refreshNotificationsAndCounts}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1209,6 +2134,14 @@ export function AppRoutes() {
           }
         />
         <Route
+          path="/assignments"
+          element={
+            <ProtectedRoute requiredPermission="manage_interviews">
+              <ProofHireWorkspace initialScreen="assignments" />
+            </ProtectedRoute>
+          }
+        />
+        <Route
           path="/my-interviews"
           element={
             <ProtectedRoute requiredPermission="view_assigned_interviews">
@@ -1246,12 +2179,17 @@ export function AppRoutes() {
             <ProtectedRoute
               requiredPermissions={[
                 'manage_candidates',
+                'manage_jobs',
                 'view_assigned_interviews',
                 'review_feedback',
+                'approve_candidates',
                 'approve_final_hiring',
                 'finalize_hiring',
                 'manage_interviews',
-                'manage_users'
+                'manage_users',
+                'view_reports',
+                'manage_email_templates',
+                'manage_permissions'
               ]}
             >
               <ProofHireWorkspace initialScreen="assistant" />
@@ -1295,6 +2233,14 @@ export function AppRoutes() {
           element={
             <ProtectedRoute requiredPermission="manage_users">
               <ProofHireWorkspace initialScreen="users" />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/role-master"
+          element={
+            <ProtectedRoute requiredRole="super_admin" requiredPermission="manage_permissions">
+              <ProofHireWorkspace initialScreen="role-master" />
             </ProtectedRoute>
           }
         />

@@ -10,7 +10,11 @@ import {
 } from './utils/auth';
 import {
   ROLES,
+  ROLE_LABELS,
   ROLE_PERMISSIONS,
+  ALL_PERMISSIONS,
+  PERMISSION_LABELS,
+  PERMISSION_DESCRIPTIONS,
   hasPermission
 } from './utils/permissions';
 import {
@@ -19,6 +23,7 @@ import {
   matchesUploadDateFilter
 } from './utils/format';
 import { composeJobDescriptionText, formatExperienceRange } from './utils/jobFormat';
+import { getDefaultFeedbackViewMode } from './components/ConsolidatedCandidateFeedbackPanel';
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -387,7 +392,28 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
+  let roleMasterStore = [];
+
   beforeEach(() => {
+    window.localStorage.clear();
+    roleMasterStore = [
+      ROLES.SUPER_ADMIN,
+      ROLES.ADMIN,
+      ROLES.INTERVIEWER,
+      ROLES.APPROVER
+    ].map((rk, idx) => ({
+      id: idx + 1,
+      role_key: rk,
+      role_name: ROLE_LABELS[rk] || rk,
+      description: `${ROLE_LABELS[rk] || rk} built-in role`,
+      is_system: true,
+      is_active: true,
+      permissions: [...(ROLE_PERMISSIONS[rk] || [])],
+      permission_count: (ROLE_PERMISSIONS[rk] || []).length,
+      assigned_user_count: sampleUsers.filter((u) => u.role === rk).length,
+      created_at: nowIso,
+      updated_at: nowIso
+    }));
     activeBackendRole = ROLES.ADMIN;
     mockAuthState.session = null;
     mockAuthState.listeners.clear();
@@ -417,6 +443,8 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
     mockAuthState.updateUser.mockReset().mockResolvedValue({ data: { user: fakeSession.user }, error: null });
     mockAuthState.refreshSession.mockReset().mockResolvedValue({ data: { session: null }, error: null });
 
+    const jobMastersStore = [master1, master2];
+    let nextJobMasterId = 10;
     const shortlistStore = [];
     const shortlistHistoryStore = [];
     const workflowStore = [];
@@ -513,29 +541,29 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         assignedJobWorkflow: getActiveWorkflowForJobId(cand.job_master_id),
         interviewEvaluation: proc
           ? {
-              total_rounds: (proc.rounds || []).length,
-              completed_rounds: (proc.rounds || []).filter((r) => r.status === 'Completed').length,
-              pending_feedback_count: (proc.rounds || []).reduce((acc, r) => {
-                const subs = feedbackStore.filter(
-                  (f) => f.interview_round_id === r.id && ['Submitted', 'Resubmitted'].includes(f.status)
-                );
-                return acc + Math.max(0, (r.interviewers || []).length - subs.length);
-              }, 0),
-              submitted_feedback_count: feedbackStore.filter(
-                (f) => f.candidate_id === cand.id && ['Submitted', 'Resubmitted'].includes(f.status)
-              ).length,
-              overall_progress_pct: 50,
-              has_conflicting_decisions: false,
-              rounds: (proc.rounds || []).map((r) => ({
-                ...r,
-                feedbacks: feedbackStore.filter((f) => f.interview_round_id === r.id)
-              })),
-              final_hiring_decision: {
-                status: 'Pending Final Hiring Decision',
-                locked: false,
-                note: 'Tracked separately from Resume Screening and Interview Round Evaluations.'
-              }
+            total_rounds: (proc.rounds || []).length,
+            completed_rounds: (proc.rounds || []).filter((r) => r.status === 'Completed').length,
+            pending_feedback_count: (proc.rounds || []).reduce((acc, r) => {
+              const subs = feedbackStore.filter(
+                (f) => f.interview_round_id === r.id && ['Submitted', 'Resubmitted'].includes(f.status)
+              );
+              return acc + Math.max(0, (r.interviewers || []).length - subs.length);
+            }, 0),
+            submitted_feedback_count: feedbackStore.filter(
+              (f) => f.candidate_id === cand.id && ['Submitted', 'Resubmitted'].includes(f.status)
+            ).length,
+            overall_progress_pct: 50,
+            has_conflicting_decisions: false,
+            rounds: (proc.rounds || []).map((r) => ({
+              ...r,
+              feedbacks: feedbackStore.filter((f) => f.interview_round_id === r.id)
+            })),
+            final_hiring_decision: {
+              status: 'Pending Final Hiring Decision',
+              locked: false,
+              note: 'Tracked separately from Resume Screening and Interview Round Evaluations.'
             }
+          }
           : null
       };
     };
@@ -567,6 +595,133 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
           ok: true,
           json: async () => ({ provider: 'gemini', model: 'gemini-3.5-flash-lite', api_key_configured: true })
         };
+      }
+      if (u.endsWith('/api/roles')) {
+        const activeList = roleMasterStore
+          .filter((r) => r.is_active)
+          .map((r) => ({
+            id: r.role_key,
+            role_id: r.id,
+            role_key: r.role_key,
+            label: r.role_name,
+            role_name: r.role_name,
+            description: r.description,
+            is_system: r.is_system,
+            is_active: r.is_active,
+            assigned_user_count: r.assigned_user_count,
+            permissions: r.permissions,
+            default_permissions: r.permissions
+          }));
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            roles: activeList,
+            permissions: ALL_PERMISSIONS.map((id) => ({
+              id,
+              label: PERMISSION_LABELS[id] || id,
+              description: PERMISSION_DESCRIPTIONS[id] || ''
+            }))
+          })
+        };
+      }
+      if (u.endsWith('/api/role-master') && method === 'GET') {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            count: roleMasterStore.length,
+            roles: roleMasterStore,
+            permissions: ALL_PERMISSIONS.map((id) => ({
+              id,
+              label: PERMISSION_LABELS[id] || id,
+              description: PERMISSION_DESCRIPTIONS[id] || ''
+            }))
+          })
+        };
+      }
+      if (u.endsWith('/api/role-master') && method === 'POST') {
+        const nextId = Math.max(0, ...roleMasterStore.map((r) => r.id)) + 1;
+        const rk = String(body.role_name || 'custom_role')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '');
+        const created = {
+          id: nextId,
+          role_key: rk,
+          role_name: body.role_name,
+          description: body.description || '',
+          is_system: false,
+          is_active: body.is_active !== false,
+          permissions: body.permissions || [],
+          permission_count: (body.permissions || []).length,
+          assigned_user_count: 0,
+          created_at: nowIso,
+          updated_at: nowIso
+        };
+        roleMasterStore = [...roleMasterStore, created];
+        return { ok: true, json: async () => ({ success: true, role: created }) };
+      }
+      if (/\/api\/role-master\/\d+\/duplicate$/.test(u) && method === 'POST') {
+        const id = Number(u.split('/').slice(-2)[0]);
+        const src = roleMasterStore.find((r) => r.id === id);
+        const nextId = Math.max(0, ...roleMasterStore.map((r) => r.id)) + 1;
+        const dupName = body.role_name || `${src?.role_name || 'Role'} (Copy)`;
+        const dup = {
+          id: nextId,
+          role_key: dupName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''),
+          role_name: dupName,
+          description: body.description ?? (src?.description || ''),
+          is_system: false,
+          is_active: body.is_active !== false,
+          permissions: [...(src?.permissions || [])],
+          permission_count: (src?.permissions || []).length,
+          assigned_user_count: 0,
+          created_at: nowIso,
+          updated_at: nowIso
+        };
+        roleMasterStore = [...roleMasterStore, dup];
+        return { ok: true, json: async () => ({ success: true, role: dup }) };
+      }
+      if (/\/api\/role-master\/\d+\/status$/.test(u) && method === 'PATCH') {
+        const id = Number(u.split('/').slice(-2)[0]);
+        roleMasterStore = roleMasterStore.map((r) =>
+          r.id === id ? { ...r, is_active: Boolean(body.is_active), updated_at: nowIso } : r
+        );
+        const updated = roleMasterStore.find((r) => r.id === id);
+        return { ok: true, json: async () => ({ success: true, role: updated }) };
+      }
+      if (/\/api\/role-master\/\d+$/.test(u) && method === 'GET') {
+        const id = Number(u.split('/').pop());
+        const found = roleMasterStore.find((r) => r.id === id);
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            role: {
+              ...found,
+              assigned_users: sampleUsers.filter((usr) => usr.role === found?.role_key)
+            }
+          })
+        };
+      }
+      if (/\/api\/role-master\/\d+$/.test(u) && method === 'PUT') {
+        const id = Number(u.split('/').pop());
+        roleMasterStore = roleMasterStore.map((r) =>
+          r.id === id
+            ? {
+              ...r,
+              role_name: body.role_name ?? r.role_name,
+              description: body.description ?? r.description,
+              permissions: body.permissions ?? r.permissions,
+              permission_count: (body.permissions ?? r.permissions).length,
+              is_active: body.is_active ?? r.is_active,
+              updated_at: nowIso
+            }
+            : r
+        );
+        const updated = roleMasterStore.find((r) => r.id === id);
+        return { ok: true, json: async () => ({ success: true, role: updated }) };
       }
       if (u.endsWith('/api/users')) {
         return { ok: true, json: async () => ({ success: true, count: sampleUsers.length, users: sampleUsers }) };
@@ -622,8 +777,25 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
       if (u.endsWith('/api/jobs/latest')) {
         return { ok: true, json: async () => ({ success: true, job: null }) };
       }
+      if (u.endsWith('/api/jobs') && method === 'POST') {
+        const dup = jobMastersStore.find(
+          (j) => (j.job_title || '').trim().toLowerCase() === (body.job_title || '').trim().toLowerCase()
+        );
+        if (dup) {
+          return { ok: false, status: 409, json: async () => ({ detail: `Duplicate job ${dup.job_title}` }) };
+        }
+        const createdJob = {
+          ...body,
+          id: nextJobMasterId++,
+          usage_count: 0,
+          created_at: nowIso,
+          updated_at: nowIso
+        };
+        jobMastersStore.unshift(createdJob);
+        return { ok: true, status: 201, json: async () => ({ success: true, job: createdJob }) };
+      }
       if (u.endsWith('/api/jobs')) {
-        return { ok: true, json: async () => ({ success: true, jobs: [master1, master2] }) };
+        return { ok: true, json: async () => ({ success: true, jobs: jobMastersStore }) };
       }
       if (u.includes('/api/shortlists/bulk') && method === 'POST') {
         const created = [];
@@ -836,7 +1008,7 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         };
       }
       if (u.includes('/api/workflows/preview') && method === 'POST') {
-        const jm = [master1, master2].find((m) => Number(m.id) === Number(body.job_master_id));
+        const jm = jobMastersStore.find((m) => Number(m.id) === Number(body.job_master_id));
         const rds = (body.rounds || []).map((r, i) => ({ ...r, sequence_order: i + 1 }));
         return {
           ok: true,
@@ -945,7 +1117,7 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         return { ok: true, json: async () => ({ success: true, count: workflowStore.length, workflows: workflowStore }) };
       }
       if (u.endsWith('/api/workflows') && method === 'POST') {
-        const jm = [master1, master2].find((m) => Number(m.id) === Number(body.job_master_id));
+        const jm = jobMastersStore.find((m) => Number(m.id) === Number(body.job_master_id));
         if (body.status === 'active' && body.job_master_id) {
           const conflict = getActiveWorkflowForJobId(body.job_master_id);
           if (conflict && !body.replace_existing) {
@@ -1099,6 +1271,69 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
             }))
           })
         };
+      }
+      if (u.includes('/api/interviews/assignment-options')) {
+        const jmMatch = u.match(/job_master_id=(\d+)/);
+        const selJmId = jmMatch ? Number(jmMatch[1]) : null;
+        const selJob = selJmId ? jobMastersStore.find((j) => Number(j.id) === selJmId) || null : null;
+        const candsForJob = selJob
+          ? sampleCandidates.filter((c) => Number(c.job_master_id) === Number(selJob.id) || (c.job_title_snapshot || '').toLowerCase() === (selJob.job_title || '').toLowerCase())
+          : [];
+        const wfsForJob = selJob ? workflowStore.filter((w) => Number(w.job_master_id) === Number(selJob.id)) : [];
+        const ivs = sampleUsers.filter((usr) => usr.status === 'active');
+        const missing = [];
+        if (selJob && candsForJob.length === 0) missing.push(`No candidates are associated with '${selJob.job_title}' yet.`);
+        if (selJob && !wfsForJob.some((w) => w.status === 'active')) missing.push(`No active saved interview workflow exists for '${selJob.job_title}'.`);
+        if (selJob && ivs.length === 0) missing.push('No authorized active interviewers found.');
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            jobs: jobMastersStore,
+            selected_job: selJob,
+            candidates: candsForJob,
+            workflows: wfsForJob,
+            interviewers: ivs.map((usr) => ({ app_user_id: usr.id, user_id: usr.supabase_user_id, full_name: usr.full_name, email: usr.email, role: usr.role })),
+            missing
+          })
+        };
+      }
+      if (u.endsWith('/api/interviews/assignments') && method === 'POST') {
+        const selJob = jobMastersStore.find((j) => Number(j.id) === Number(body.job_master_id));
+        const cand = sampleCandidates.find((c) => Number(c.id) === Number(body.candidate_id));
+        const wf = workflowStore.find((w) => Number(w.id) === Number(body.workflow_id));
+        const rd = (wf?.rounds || []).find((r) => Number(r.sequence_order) === Number(body.sequence_order));
+        const iv = sampleUsers.find((usr) => (body.interviewer_user_ids || []).includes(usr.supabase_user_id));
+        const newProcId = nextProcessId++;
+        processStore.push({
+          id: newProcId,
+          candidate_id: cand.id,
+          job_master_id: selJob.id,
+          workflow_id: wf.id,
+          workflow_name_snapshot: wf.name,
+          workflow_version_number: wf.current_version_number || 1,
+          status: 'In Progress',
+          total_rounds: (wf.rounds || []).length
+        });
+        const newRound = {
+          id: nextRoundInstanceId++,
+          process_id: newProcId,
+          candidate_id: cand.id,
+          candidate_name: cand.name,
+          job_master_id: selJob.id,
+          job_title: selJob.job_title,
+          sequence_order: Number(body.sequence_order),
+          round_name: rd?.round_name || 'Round 1',
+          interview_type: rd?.interview_type || 'HR Screening',
+          status: 'Scheduled',
+          interview_date: body.interview_date,
+          start_time: body.start_time,
+          interview_mode: body.interview_mode,
+          meeting_location: body.meeting_location,
+          interviewers: iv ? [{ interviewer_user_id: iv.supabase_user_id, interviewer_name: iv.full_name }] : []
+        };
+        roundInstanceStore.push(newRound);
+        return { ok: true, status: 201, json: async () => ({ success: true, round: newRound }) };
       }
       if (u.includes('/api/interviews/assignments')) {
         const procsWithRounds = processStore.map((p) => {
@@ -1286,6 +1521,7 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
             candidate_id: 101,
             author_user_id: 'user-uuid-1',
             notes: body.notes || '',
+            conduct_data: body.conduct_data || prepNotesStore[key]?.conduct_data || { questions: [], conduct_notes: {} },
             updated_at: nowIso
           };
         }
@@ -1298,6 +1534,7 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
               candidate_id: 101,
               author_user_id: 'user-uuid-1',
               notes: '',
+              conduct_data: { questions: [], conduct_notes: {} },
               updated_at: null
             }
           })
@@ -1352,34 +1589,52 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         const rid = Number(roundDetailMatch[1]);
         const r = roundInstanceStore.find((item) => item.id === rid);
         const prep = prepNotesStore[`${rid}:user-uuid-1`];
+        const roundFbEntry = feedbackStore.find((f) => f.interview_round_id === r?.id && f.interviewer_user_id === 'user-uuid-1');
         return {
           ok: true,
           json: async () => ({
             success: true,
             round: r
               ? {
-                  ...r,
-                  job_department: 'Engineering',
-                  job_overview: 'Build React and Python services.',
-                  job_min_experience: 4,
-                  job_max_experience: 8,
-                  job_required_skills: ['React', 'Python'],
-                  job_preferred_skills: ['Playwright'],
-                  decision_options: ['Pass', 'Hold', 'Fail'],
-                  min_passing_criteria: 'Clean state architecture & debugging depth',
-                  fitScore: 86,
-                  fitBand: 'High Fit',
-                  candidateRole: 'Frontend Engineer',
-                  candidateSkills: ['React', 'Playwright'],
-                  candidateExperience: '5 years',
-                  candidateStrengths: ['Strong Playwright scripting'],
-                  candidateGaps: ['Limited CI setup'],
-                  candidateSuggestedQuestions: ['Walk through your test framework design.'],
-                  my_preparation_notes: prep ? prep.notes : '',
-                  my_preparation_notes_updated_at: prep ? prep.updated_at : null,
-                  has_preparation_notes: Boolean(prep && prep.notes),
-                  history: roundHistoryStore.filter((h) => h.interview_round_id === rid)
-                }
+                ...r,
+                my_feedback_id: roundFbEntry ? roundFbEntry.id : null,
+                my_feedback_status: roundFbEntry ? roundFbEntry.status : 'Pending',
+                job_department: 'Engineering',
+                job_overview: 'Build React and Python services.',
+                job_min_experience: 4,
+                job_max_experience: 8,
+                job_required_skills: ['React', 'Python'],
+                job_preferred_skills: ['Playwright'],
+                decision_options: ['Pass', 'Hold', 'Fail'],
+                min_passing_criteria: 'Clean state architecture & debugging depth',
+                fitScore: 86,
+                fitBand: 'High Fit',
+                candidateRole: 'Frontend Engineer',
+                candidateSkills: ['React', 'Playwright'],
+                candidateExperience: '5 years',
+                candidateStrengths: ['Strong Playwright scripting'],
+                candidateGaps: ['Limited CI setup'],
+                candidateSuggestedQuestions: ['Walk through your test framework design.'],
+                previous_round_feedback: [
+                  {
+                    interview_round_id: Math.max(1, rid - 1),
+                    round_name: 'Initial Screening',
+                    interview_type: 'HR Screening',
+                    interviewer_name: 'HR Admin',
+                    decision: 'Pass',
+                    overall_rating: 4,
+                    key_strengths: 'Clear communication',
+                    areas_of_improvement: 'Verify React rendering optimization depth',
+                    concerns_risks: '',
+                    questions_asked: '1. Walk through your career trajectory so far.'
+                  }
+                ],
+                my_preparation_notes: prep ? prep.notes : '',
+                my_conduct_data: prep && prep.conduct_data ? prep.conduct_data : { questions: [], conduct_notes: {} },
+                my_preparation_notes_updated_at: prep ? prep.updated_at : null,
+                has_preparation_notes: Boolean(prep && (prep.notes || (prep.conduct_data?.questions || []).length > 0)),
+                history: roundHistoryStore.filter((h) => h.interview_round_id === rid)
+              }
               : null
           })
         };
@@ -1793,6 +2048,211 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         if (method === 'PUT') Object.assign(finalConfigStore, body);
         return { ok: true, json: async () => ({ success: true, config: finalConfigStore }) };
       }
+      const buildConsolidatedMock = (cid) => {
+        const cand = sampleCandidates.find((c) => c.id === Number(cid)) || sampleCandidates[0];
+        const proc = processStore.find((p) => p.candidate_id === cand.id);
+        const wf = proc ? workflowStore.find((w) => w.id === proc.workflow_id) : null;
+        const rds = (proc ? roundInstanceStore.filter((r) => r.process_id === proc.id) : [])
+          .slice()
+          .sort((a, b) => Number(a.sequence_order || 1) - Number(b.sequence_order || 1));
+        const fr = finalReviewStore[cand.id];
+        const submittedFbs = feedbackStore.filter((f) => f.candidate_id === cand.id && f.status !== 'Draft');
+        const roundNameById = Object.fromEntries(rds.map((r) => [r.id, r.round_name]));
+        const avgField = (field) => {
+          const vals = submittedFbs.map((f) => Number(f[field])).filter((n) => Number.isFinite(n) && n > 0);
+          return vals.length ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2)) : null;
+        };
+        const decisions = submittedFbs.map((f) => f.decision).filter(Boolean);
+        const hasFail = decisions.includes('Fail');
+        const hasHold = decisions.some((d) => d === 'Hold' || d === 'Needs Further Review');
+        const hasPass = decisions.includes('Pass');
+        const advisoryRec = !submittedFbs.length
+          ? 'Pending Evaluation'
+          : hasFail || (hasPass && hasHold)
+            ? 'Mixed / Management Review Recommended'
+            : hasHold
+              ? 'Hold / Further Assessment'
+              : 'Proceed / Hire Consideration';
+
+        const conflicts = [];
+        rds.forEach((r) => {
+          const rfbs = submittedFbs.filter((f) => f.interview_round_id === r.id);
+          const uDecs = Array.from(new Set(rfbs.map((f) => f.decision).filter(Boolean)));
+          if (uDecs.length > 1) {
+            conflicts.push({
+              round_id: r.id,
+              round_name: r.round_name,
+              details: rfbs.map((f) => `${f.interviewer_name}: ${f.decision}`).join(' vs ')
+            });
+          }
+        });
+        if (!conflicts.length && hasPass && (hasHold || hasFail)) {
+          conflicts.push({
+            round_id: null,
+            round_name: 'Cross-Round Decision Variance',
+            details: submittedFbs.map((f) => `${roundNameById[f.interview_round_id] || 'Round'} (${f.interviewer_name}): ${f.decision}`).join(' vs ')
+          });
+        }
+
+        const strengthCounts = {};
+        const gapCounts = {};
+        submittedFbs.forEach((f) => {
+          if (f.key_strengths) {
+            const k = f.key_strengths.trim();
+            if (!strengthCounts[k]) strengthCounts[k] = { text: k, count: 0, interviewers: [] };
+            strengthCounts[k].count += 1;
+            strengthCounts[k].interviewers.push(f.interviewer_name);
+          }
+          if (f.areas_of_improvement) {
+            const k = f.areas_of_improvement.trim();
+            if (!gapCounts[k]) gapCounts[k] = { text: k, count: 0, interviewers: [] };
+            gapCounts[k].count += 1;
+            gapCounts[k].interviewers.push(f.interviewer_name);
+          }
+        });
+
+        const trajectory = rds
+          .map((r) => {
+            const rfbs = submittedFbs.filter((f) => f.interview_round_id === r.id && Number(f.overall_rating) > 0);
+            if (!rfbs.length) return null;
+            const avgO = Number((rfbs.reduce((s, f) => s + Number(f.overall_rating), 0) / rfbs.length).toFixed(2));
+            return {
+              round_id: r.id,
+              round_name: r.round_name,
+              sequence_order: r.sequence_order || 1,
+              avg_overall_rating: avgO
+            };
+          })
+          .filter(Boolean);
+
+        const trendSummary =
+          trajectory.length >= 2
+            ? trajectory[trajectory.length - 1].avg_overall_rating > trajectory[0].avg_overall_rating
+              ? `Improved across rounds (+${(trajectory[trajectory.length - 1].avg_overall_rating - trajectory[0].avg_overall_rating).toFixed(2)} pts)`
+              : trajectory[trajectory.length - 1].avg_overall_rating < trajectory[0].avg_overall_rating
+                ? `Lower rating in later round (${(trajectory[trajectory.length - 1].avg_overall_rating - trajectory[0].avg_overall_rating).toFixed(2)} pts)`
+                : 'Consistent performance across rounds'
+            : 'Single/Pending round data';
+
+        const completedRounds = rds.filter((r) => r.status === 'Completed').length;
+        const jobTitle = cand.job?.title || cand.job_title_snapshot || 'Senior Backend Engineer';
+
+        return {
+          overview: {
+            candidate_id: cand.id,
+            candidate_name: cand.name,
+            job_title: jobTitle,
+            department: 'Engineering',
+            current_hiring_status: fr?.status || cand.shortlist_status || 'In Progress',
+            workflow_name: wf?.name || 'Standard Interview Workflow',
+            total_rounds: rds.length,
+            completed_interview_rounds: completedRounds,
+            pending_interview_rounds: Math.max(0, rds.length - completedRounds),
+            total_submitted_feedback: submittedFbs.length,
+            pending_feedback: Math.max(0, rds.length - submittedFbs.length),
+            approval_status: {
+              round_approval_status: rds.length && rds.every((r) => r.approval_status === 'Approved') ? 'All Rounds Approved' : 'Pending Approval',
+              final_approval_status: fr?.approval_status || 'Not Required'
+            },
+            overall_recommendation: advisoryRec
+          },
+          short_view: {
+            candidate_name: cand.name,
+            job_title: jobTitle,
+            assistant_summary_label: 'Assistant-Generated Summary (Advisory Only — Not an Interviewer Decision)',
+            overall_performance_summary: `${cand.name} has ${completedRounds} of ${rds.length} round(s) completed with ${submittedFbs.length} submitted evaluation(s).`,
+            technical_assessment: {
+              average_rating: avgField('technical_rating'),
+              weighted_score_avg: submittedFbs.length ? 86 : null,
+              observations: submittedFbs
+                .filter((f) => f.technical_observations)
+                .map((f) => ({ round_name: roundNameById[f.interview_round_id] || 'Round', interviewer_name: f.interviewer_name, text: f.technical_observations }))
+            },
+            communication_assessment: {
+              average_rating: avgField('communication_rating'),
+              observations: submittedFbs
+                .filter((f) => f.communication_observations)
+                .map((f) => ({ round_name: roundNameById[f.interview_round_id] || 'Round', interviewer_name: f.interviewer_name, text: f.communication_observations }))
+            },
+            problem_solving_assessment: {
+              average_rating: avgField('problem_solving_rating'),
+              experience_rating: avgField('experience_rating'),
+              professionalism_rating: avgField('professionalism_rating')
+            },
+            key_strengths: submittedFbs
+              .filter((f) => f.key_strengths)
+              .map((f) => ({ round_name: roundNameById[f.interview_round_id] || 'Round', interviewer: f.interviewer_name, text: f.key_strengths })),
+            key_weaknesses: Object.values(gapCounts),
+            important_concerns: submittedFbs
+              .filter((f) => f.concerns_risks)
+              .map((f) => ({ round_name: roundNameById[f.interview_round_id] || 'Round', interviewer: f.interviewer_name, text: f.concerns_risks })),
+            round_wise_decisions: rds.map((r) => {
+              const rfbs = submittedFbs.filter((f) => f.interview_round_id === r.id);
+              const rVals = rfbs.map((f) => Number(f.overall_rating)).filter((n) => n > 0);
+              return {
+                round_id: r.id,
+                sequence_order: r.sequence_order || 1,
+                round_name: r.round_name,
+                submitted_count: rfbs.length,
+                expected_count: Math.max(1, rfbs.length),
+                avg_overall_rating: rVals.length ? Number((rVals.reduce((a, b) => a + b, 0) / rVals.length).toFixed(2)) : null,
+                decisions: rfbs.map((f) => f.decision).filter(Boolean),
+                approval_status: r.approval_status || 'Pending Approval'
+              };
+            }),
+            interviewer_recommendations: submittedFbs.map((f) => ({
+              interviewer_name: f.interviewer_name,
+              round_name: roundNameById[f.interview_round_id] || 'Round',
+              decision: f.decision,
+              recommended_next_steps: f.recommended_next_steps || ''
+            })),
+            final_recommendation: {
+              advisory_signal: advisoryRec,
+              human_final_decision: fr?.current_decision || '',
+              disclaimer: 'Assistant-generated advisory summary only. Authorized human review and manual confirmation required.'
+            }
+          },
+          long_view: {
+            read_only_note: 'Original submitted feedback is read-only and preserved verbatim.',
+            rounds: rds.map((r) => {
+              const rfbs = submittedFbs.filter((f) => f.interview_round_id === r.id);
+              const fbIds = new Set(rfbs.map((f) => f.id));
+              return {
+                round_id: r.id,
+                sequence_order: r.sequence_order || 1,
+                round_name: r.round_name,
+                interview_type: r.interview_type || 'Technical Interview',
+                interview_date: r.interview_date || nowIso.slice(0, 10),
+                start_time: r.start_time || '10:00',
+                interviewers: (r.interviewers || []).length ? r.interviewers : [{ interviewer_name: rfbs[0]?.interviewer_name || 'Assigned Interviewer' }],
+                status: r.status || 'Completed',
+                approval_status: r.approval_status || 'Pending Approval',
+                pending_feedback_count: rfbs.length ? 0 : 1,
+                submissions: rfbs.map((f) => ({
+                  ...f,
+                  feedback_id: f.id,
+                  calculated_score: 88
+                })),
+                approver_comments_restricted: false,
+                approver_comments: approvalHistoryStore.filter((h) => fbIds.has(h.feedback_id))
+              };
+            })
+          },
+          comparison: {
+            attribution_note: 'Original observations are shown with interviewer attribution.',
+            improvement_between_rounds: {
+              trend_summary: trendSummary,
+              trajectory
+            },
+            consistent_strengths: Object.values(strengthCounts),
+            repeated_skill_gaps: Object.values(gapCounts),
+            conflicting_observations: conflicts,
+            areas_requiring_further_assessment: conflicts.length
+              ? ['Review conflicting round recommendations before final decision.']
+              : rds.filter((r) => submittedFbs.filter((f) => f.interview_round_id === r.id).length === 0).map((r) => `Pending feedback for ${r.round_name}`)
+          }
+        };
+      };
       const buildFinalDetail = (cid) => {
         const cand = sampleCandidates.find((c) => c.id === Number(cid)) || sampleCandidates[0];
         const proc = processStore.find((p) => p.candidate_id === cand.id);
@@ -1806,6 +2266,8 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
           status: 'Ready for Final Review',
           approval_status: 'Not Required',
           final_review_comments: '',
+          management_review_comments: '',
+          additional_considerations: '',
           overall_suitability: '',
           recommendation: '',
           current_decision: '',
@@ -1867,9 +2329,21 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
           review_assignments: [],
           decision_versions: [],
           final_history: finalHistoryStore.filter((h) => h.candidate_id === cand.id),
-          approval_config: finalConfigStore
+          approval_config: finalConfigStore,
+          consolidated_feedback: buildConsolidatedMock(cand.id)
         };
       };
+      const consFbMatch = u.match(/\/api\/candidates\/(\d+)\/consolidated-feedback/);
+      if (consFbMatch && method === 'GET') {
+        const cid = Number(consFbMatch[1]);
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            consolidated_feedback: buildConsolidatedMock(cid)
+          })
+        };
+      }
       const frDraftMatch = u.match(/\/api\/final-review\/(\d+)\/draft$/);
       if (frDraftMatch && method === 'PUT') {
         const cid = Number(frDraftMatch[1]);
@@ -1923,6 +2397,14 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
         };
         d.final_review.status = map[body.decision_type] || 'Selected';
         d.final_review.current_decision = body.decision_type;
+        if (body.management_comments !== undefined) {
+          d.final_review.management_review_comments = body.management_comments;
+          d.final_review.management_comments = body.management_comments;
+        }
+        if (body.additional_notes !== undefined) {
+          d.final_review.additional_considerations = body.additional_notes;
+          d.final_review.additional_notes = body.additional_notes;
+        }
         finalHistoryStore.unshift({
           id: nextHistoryId++,
           candidate_id: cid,
@@ -2048,17 +2530,1022 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
           })
         };
       }
+      if (u.includes('/api/assistant/context')) {
+        const isJobs = u.includes('screen=jobs');
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            context: {
+              user: { role: activeBackendRole, role_name: activeBackendRole, permissions: ROLE_PERMISSIONS[activeBackendRole] },
+              page: { screen: isJobs ? 'jobs' : 'assistant' },
+              selected_job: isJobs ? master1 : null,
+              candidate: null,
+              interview_round: null,
+              suggested_prompts: isJobs
+                ? ['Draft an interview workflow for Senior Full Stack Engineer', 'How many candidates are currently in the recruitment pipeline?']
+                : [
+                  'How many candidates are currently in the recruitment pipeline?',
+                  'Which approvals are pending?',
+                  'What actions require my attention today?'
+                ]
+            }
+          })
+        };
+      }
+      if (/\/api\/assistant\/conversations\/\d+$/.test(u) && method === 'DELETE') {
+        const cid = Number(u.split('/').pop());
+        const idx = assistantConversationsStore.findIndex((c) => c.id === cid);
+        if (idx >= 0) assistantConversationsStore.splice(idx, 1);
+        return { ok: true, json: async () => ({ success: true, cleared: true, conversation_id: cid }) };
+      }
       if (u.includes('/api/assistant/conversations')) {
         return { ok: true, json: async () => ({ success: true, conversations: assistantConversationsStore }) };
       }
       if (u.includes('/api/assistant/chat') && method === 'POST') {
+        if (global.__failNextAssistantChat) {
+          global.__failNextAssistantChat = false;
+          return { ok: false, status: 503, json: async () => ({ detail: 'Simulated Gemini API error' }) };
+        }
+        const qLower = String(body.question || '').toLowerCase();
+        const isEmptyDraftCase = qLower.includes('empty job draft');
+        const isAltJobCreate = qLower.includes('senior hr partner');
+        const isStep6JobOnly = qLower.includes('prepare a job master draft for hr manager');
+        const isJobDeptUpdate = (body.active_draft?.module === 'job_masters' || body.active_drafts?.job_masters) && qLower.includes('department') && qLower.includes('administration');
+        const isJobDescUpdate = (body.active_draft?.module === 'job_masters' || body.active_drafts?.job_masters) && qLower.includes('job description');
+        const isShowCurrentJobDraft = (body.active_draft?.module === 'job_masters' || body.active_drafts?.job_masters) && qLower.includes('current draft');
+        const isRoleCreate = qLower.includes('talent operations role') && qLower.includes('create');
+        const isRoleUpdate = (body.active_draft?.module === 'role_master' || body.active_drafts?.role_master) && qLower.includes('role description');
+        const isUserCreate = qLower.includes('neha verma') && qLower.includes('add user');
+        const isAssignDraft = qLower.includes('prepare an interview assignment');
+        const isQDraft = qLower.includes('suggest interview questions for alice');
+        const isFbDraft = qLower.includes('prepare structured feedback for alice');
+        const isFbUpdate = (body.active_draft?.module === 'interview_feedback' || body.active_drafts?.interview_feedback) && qLower.includes('communication feedback');
+        const isEmailDraft = qLower.includes('prepare an email for alice');
+        const isEmailPolish = (body.active_draft?.module === 'email_communication' || body.active_drafts?.email_communication) && qLower.includes('more professional');
+        const isFinalReportDraft = qLower.includes('final hiring report for alice');
+        const isReportPreviewDraft = qLower.includes('pipeline report preview');
+        const isHrManagerCompound = !isEmptyDraftCase && !isAltJobCreate && !isStep6JobOnly && !isRoleCreate && qLower.includes('hr manager') && qLower.includes('workflow');
+        const isOpenAssignQ = qLower.includes('open interview assignments');
+        const isActionableCreate = !isHrManagerCompound && !isEmptyDraftCase && !isAltJobCreate && !isStep6JobOnly && !isRoleCreate && qLower.includes('create') && qLower.includes('workflow');
+        const isChangeRound2 = (body.active_draft || body.active_drafts?.workflows) && qLower.includes('round 2') && qLower.includes('60');
+        const isAddTech = (body.active_draft || body.active_drafts?.workflows) && qLower.includes('add') && qLower.includes('technical assessment');
+        const isShowWf = (body.active_draft || body.active_drafts?.workflows) && qLower.includes('complete workflow');
+        const isAmbiguousWf = qLower === 'draft an interview workflow';
+        const isLegacyDraft = !isActionableCreate && !isHrManagerCompound && !isAmbiguousWf && !isEmptyDraftCase && !isAltJobCreate && !isStep6JobOnly && !isRoleCreate && qLower.includes('draft') && qLower.includes('workflow');
+
+        if (isStep6JobOnly || isJobDeptUpdate || isJobDescUpdate || isShowCurrentJobDraft) {
+          const prevJmDraft = body.active_drafts?.job_masters || (body.active_draft?.module === 'job_masters' ? body.active_draft : null) || {};
+          const prevJmData = prevJmDraft.data || {};
+          if (isShowCurrentJobDraft) {
+            return {
+              ok: true,
+              json: async () => ({
+                success: true,
+                reply: {
+                  conversation_id: 8001,
+                  response_type: 'conversational_answer',
+                  request_id: 'req-jm-show-1',
+                  detected_intent: 'show_current_draft',
+                  target_module: 'job_masters',
+                  answer_text: `Current Job Master draft for '${prevJmData.job_title || 'HR Manager'}' (${prevJmData.department || ''}${prevJmData.location ? `, ${prevJmData.location}` : ''}, Draft – Not Saved).`,
+                  key_points: [
+                    `Job Title: ${prevJmData.job_title || ''}`,
+                    `Department: ${prevJmData.department || ''}`,
+                    `Location: ${prevJmData.location || '(blank)'}`,
+                    `Description: ${prevJmData.job_description || ''}`
+                  ],
+                  structured_draft: null,
+                  navigation_links: [{ label: 'Open Job Master', screen: 'jobs' }],
+                  agent_used: 'AssistantOrchestrator',
+                  model_used: 'deterministic-orchestrator'
+                }
+              })
+            };
+          }
+          const nextJmData = {
+            job_title: prevJmData.job_title || 'HR Manager',
+            department: isJobDeptUpdate ? 'Administration' : (prevJmData.department || 'Human Resources'),
+            employment_type: prevJmData.employment_type || '',
+            location: prevJmData.location || '',
+            min_experience: prevJmData.min_experience ?? 5,
+            max_experience: prevJmData.max_experience ?? 8,
+            job_overview: prevJmData.job_overview || 'Lead HR operations, talent acquisition, and compliance.',
+            job_description: isJobDescUpdate
+              ? `Lead ${prevJmData.department || 'Administration'} programs, policy governance, and organizational coordination for ${prevJmData.job_title || 'HR Manager'}.`
+              : (prevJmData.job_description || 'Manage HR policies, talent acquisition, and employee relations.'),
+            key_responsibilities: prevJmData.key_responsibilities || ['Lead HR policy and compliance programs'],
+            required_skills: prevJmData.required_skills || ['HR Operations', 'Employee Relations'],
+            preferred_skills: prevJmData.preferred_skills || [],
+            required_qualifications: prevJmData.required_qualifications || ["Bachelor's degree in HR or related field"],
+            preferred_qualifications: prevJmData.preferred_qualifications || [],
+            additional_requirements: prevJmData.additional_requirements || '',
+            status: prevJmData.status || 'active'
+          };
+          const jmSd = {
+            draft_id: prevJmDraft.draft_id || 'draft-jm-step6-1',
+            module: 'job_masters',
+            module_label: 'Job Master',
+            target_screen: 'jobs',
+            target_form: 'JobMasterForm',
+            action_label: 'Apply to Job Master',
+            mode: 'create',
+            status: isStep6JobOnly ? 'draft_generated' : 'draft_edited',
+            saved: false,
+            requires_human_action: true,
+            suggested_fields: ['job_overview', 'job_description', 'key_responsibilities', 'required_skills'],
+            validation: { valid: true, errors: [], warnings: [] },
+            data: nextJmData
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isStep6JobOnly ? 'structured_draft' : 'draft_update',
+                request_id: 'req-jm-step6-1',
+                detected_intent: isStep6JobOnly ? 'job_master_draft' : 'job_master_update',
+                target_module: 'job_masters',
+                answer_text: isStep6JobOnly
+                  ? "Prepared an editable Job Master draft for 'HR Manager' (Human Resources). Draft – Not Saved."
+                  : isJobDeptUpdate
+                    ? "Updated draft Department to 'Administration' (Draft – Not Saved)."
+                    : 'Updated draft Job Description while preserving your existing edits (Draft – Not Saved).',
+                key_points: [`Job Title: ${nextJmData.job_title}`, `Department: ${nextJmData.department}`],
+                structured_draft: jmSd,
+                structured_drafts: [jmSd],
+                navigation_links: [{ label: 'Apply to Job Master', screen: 'jobs', action: 'apply_universal_draft', module: 'job_masters' }],
+                agent_used: 'AssistantOrchestrator',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isRoleCreate || isRoleUpdate) {
+          const prevData = (body.active_drafts?.role_master || body.active_draft)?.data || {};
+          const roleSd = {
+            draft_id: 'draft-role-ops-1',
+            draft_type: 'role_master',
+            module: 'role_master',
+            module_label: 'User Role Master',
+            target_screen: 'role-master',
+            target_form: 'RoleFormModal',
+            action_label: 'Apply to User Role Master',
+            mode: 'create',
+            status: isRoleUpdate ? 'draft_edited' : 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Role: Talent Operations (2 permissions)',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              role_name: prevData.role_name || 'Talent Operations',
+              description: isRoleUpdate ? 'Leads talent operations and shortlisting.' : 'Coordinates job intake and shortlists.',
+              is_active: true,
+              permissions: ['manage_jobs', 'shortlist_candidates']
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isRoleUpdate ? 'draft_update' : 'structured_draft',
+                answer_text: isRoleUpdate ? 'Updated User Role Master draft.' : 'Prepared User Role Master draft for Talent Operations.',
+                key_points: [],
+                structured_draft: roleSd,
+                structured_drafts: [roleSd],
+                navigation_links: [{ label: 'Apply to User Role Master', screen: 'role-master', action: 'apply_universal_draft', module: 'role_master' }],
+                agent_used: 'AssistantOrchestrator',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isUserCreate) {
+          const userSd = {
+            draft_id: 'draft-user-1',
+            module: 'user_management',
+            module_label: 'User Management',
+            target_screen: 'users',
+            target_form: 'UserFormModal',
+            action_label: 'Apply to User Form',
+            mode: 'create',
+            status: 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'User: Neha Verma (interviewer)',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: { full_name: 'Neha Verma', email: 'neha@acme.com', role: 'interviewer', is_active: true }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared User Management draft for Neha Verma.',
+                structured_draft: userSd,
+                structured_drafts: [userSd],
+                navigation_links: [{ label: 'Apply to User Form', screen: 'users', action: 'apply_universal_draft', module: 'user_management' }],
+                agent_used: 'AssistantOrchestrator',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isAssignDraft) {
+          const assignSd = {
+            draft_id: 'draft-assign-1',
+            module: 'interview_assignments',
+            module_label: 'Interview Assignment & Scheduling',
+            target_screen: 'assignments',
+            target_form: 'InterviewAssignmentsScreen',
+            action_label: 'Apply to Interview Assignment',
+            mode: 'create',
+            status: 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Assignment Draft: Alice Tester',
+            validation: { valid: true, errors: [], warnings: ['Select interview date before saving.'] },
+            data: {
+              job_master_id: '1',
+              job_title: 'Senior Backend Engineer',
+              candidate_id: '101',
+              candidate_name: 'Alice Tester',
+              workflow_id: '10',
+              sequence_order: '1',
+              interviewer_user_ids: ['sub-interviewer-1'],
+              interview_date: '2026-12-23',
+              start_time: '14:00',
+              interview_mode: 'Online',
+              meeting_location: ''
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared Interview Assignment draft for Alice Tester.',
+                structured_draft: assignSd,
+                structured_drafts: [assignSd],
+                navigation_links: [{ label: 'Apply to Interview Assignment', screen: 'assignments', action: 'apply_universal_draft', module: 'interview_assignments' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isQDraft) {
+          const iqSd = {
+            draft_id: 'draft-iq-1',
+            module: 'interview_questions',
+            module_label: 'Interview Questions',
+            target_screen: 'my-interviews',
+            target_form: 'InterviewDetailWorkspace',
+            action_label: 'Apply to Conduct Interview Questions',
+            mode: 'create',
+            status: 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Alice Tester · Interview Questions',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              round_id: 1200,
+              candidate_id: 101,
+              candidate_name: 'Alice Tester',
+              questions: ['Explain Postgres indexing choices.', 'Describe distributed cache invalidation.'],
+              notes: 'Suggested Questions for Alice Tester:\n1. Explain Postgres indexing choices.\n2. Describe distributed cache invalidation.'
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared tailored interview questions for Alice Tester.',
+                structured_draft: iqSd,
+                structured_drafts: [iqSd],
+                navigation_links: [{ label: 'Apply to Conduct Interview Questions', screen: 'my-interviews', action: 'apply_universal_draft', module: 'interview_questions' }],
+                agent_used: 'CandidateAnalysisAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        const isP12dGenQ =
+          qLower.includes('generate tailored interview questions') ||
+          qLower.includes('generate five technical questions');
+        const isP12dMoreQ =
+          (qLower.includes('additional') && qLower.includes('questions')) ||
+          qLower.includes('react performance');
+        const isP12dSimplifyQ = qLower.includes('simplify question');
+        const isP12dStrongGuide = qLower.includes('strong answer should demonstrate');
+        const isP12dVoiceAns = qLower.includes('candidate answer:');
+
+        if (isP12dGenQ || isP12dMoreQ || isP12dSimplifyQ || isP12dStrongGuide || isP12dVoiceAns) {
+          const prevCd =
+            body.active_drafts?.conduct_interview ||
+            (body.active_draft?.module === 'conduct_interview' ? body.active_draft : null) ||
+            {};
+          const prevData = prevCd.data || {};
+          const prevItems = Array.isArray(prevData.question_items) ? prevData.question_items.map((x) => ({ ...x })) : [];
+          const prevCn = { ...(prevData.conduct_notes || {}) };
+          const targetRid = body.interview_round_id || prevData.round_id || 1200;
+
+          let nextItems = prevItems;
+          let respType = 'draft_update';
+          if (isP12dGenQ) {
+            respType = 'structured_draft';
+            nextItems = [
+              { id: 'q-1', question: 'How do you isolate re-render bottlenecks in complex React trees?', category: 'Technical Knowledge', source: 'assistant', asked: false, note: '', candidate_answer: '', strong_answer_guide: '' },
+              { id: 'q-2', question: 'Describe how you architect backend API pagination, caching, and error retries for high-load endpoints.', category: 'Technical Knowledge', source: 'assistant', asked: false, note: '', candidate_answer: '', strong_answer_guide: '' },
+              { id: 'q-3', question: 'Walk through an intermittent CI test flake or state synchronization bug you diagnosed end-to-end.', category: 'Problem Solving', source: 'assistant', asked: false, note: '', candidate_answer: '', strong_answer_guide: '' },
+              { id: 'q-4', question: 'How do you align technical refactoring trade-offs with product release timelines?', category: 'Communication', source: 'assistant', asked: false, note: '', candidate_answer: '', strong_answer_guide: '' },
+              { id: 'q-5', question: 'Scenario: Production latency spikes 4x after a schema release. Walk through your mitigation steps.', category: 'Scenario-Based', source: 'assistant', asked: false, note: '', candidate_answer: '', strong_answer_guide: '' }
+            ];
+          } else if (isP12dMoreQ) {
+            nextItems.push({
+              id: `q-more-${nextItems.length + 1}`,
+              question: 'Scenario (React performance): How do you diagnose unnecessary context consumer re-renders under streaming updates?',
+              category: 'Scenario-Based',
+              source: 'assistant',
+              asked: false,
+              note: '',
+              candidate_answer: '',
+              strong_answer_guide: ''
+            });
+          } else if (isP12dSimplifyQ && nextItems[1]) {
+            nextItems[1].question = 'In simple terms, how do you paginate and cache an API endpoint safely?';
+          } else if (isP12dStrongGuide && nextItems[0]) {
+            nextItems[0].strong_answer_guide =
+              'Explains React profiler diagnostics, state colocation, memoization trade-offs, and before/after render metrics.';
+          } else if (isP12dVoiceAns) {
+            const cleaned = body.question.replace(/^candidate answer:\s*/i, '').trim();
+            prevCn.candidate_answers = prevCn.candidate_answers ? `${prevCn.candidate_answers}\n- ${cleaned}` : cleaned;
+          }
+
+          const cdSd = {
+            draft_id: prevCd.draft_id || 'draft-conduct-12d',
+            module: 'conduct_interview',
+            module_label: 'Conduct Interview',
+            target_screen: 'my-interviews',
+            target_form: 'InterviewDetailWorkspace',
+            action_label: 'Open Conduct Interview Workspace',
+            mode: 'create',
+            status: isP12dGenQ ? 'draft_generated' : 'draft_edited',
+            saved: false,
+            requires_human_action: true,
+            summary: `Alice Tester · Technical Round (${nextItems.length} questions)`,
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              round_id: targetRid,
+              candidate_id: 101,
+              candidate_name: 'Alice Tester',
+              round_name: 'Technical Round',
+              job_title: 'Senior Engineer',
+              questions: nextItems.map((q) => q.question),
+              question_items: nextItems,
+              conduct_notes: prevCn,
+              notes: `Suggested Questions for Alice Tester:\n${nextItems.map((q, idx) => `${idx + 1}. [${q.category}] ${q.question}`).join('\n')}`
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: respType,
+                input_mode: body.input_mode || 'text',
+                answer_text: 'Updated Conduct Interview draft cleanly.',
+                structured_draft: cdSd,
+                structured_drafts: [cdSd],
+                navigation_links: [{ label: 'Open Conduct Interview Workspace', screen: 'my-interviews', action: 'apply_universal_draft', module: 'conduct_interview' }],
+                agent_used: 'CandidateAnalysisAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        const isP12eFbInitial =
+          qLower.includes('strong react knowledge') && qLower.includes('recommend pass');
+        const isP12eFbRefine =
+          (body.active_draft?.module === 'interview_feedback' || body.active_drafts?.interview_feedback) &&
+          (qLower.includes('communication rating to 4') || qLower.includes('explained technical concepts clearly'));
+
+        if (isP12eFbInitial || isP12eFbRefine) {
+          const prevFb =
+            body.active_drafts?.interview_feedback ||
+            (body.active_draft?.module === 'interview_feedback' ? body.active_draft : null) ||
+            {};
+          const prevData = prevFb.data || {};
+          const mergedData = {
+            round_id: prevData.round_id || body.interview_round_id || 1200,
+            candidate_id: prevData.candidate_id || 101,
+            candidate_name: prevData.candidate_name || 'Alice Tester',
+            overall_rating: prevData.overall_rating ?? null,
+            technical_rating: prevData.technical_rating ?? null,
+            communication_rating: isP12eFbRefine ? 4 : (prevData.communication_rating ?? null),
+            problem_solving_rating: prevData.problem_solving_rating ?? null,
+            experience_rating: prevData.experience_rating ?? null,
+            professionalism_rating: prevData.professionalism_rating ?? null,
+            key_strengths: isP12eFbInitial
+              ? 'Strong React knowledge, good component design skills.'
+              : (prevData.key_strengths || ''),
+            areas_of_improvement: isP12eFbInitial
+              ? 'Performance optimization.'
+              : (prevData.areas_of_improvement || ''),
+            technical_observations: isP12eFbRefine
+              ? `${prevData.technical_observations ? `${prevData.technical_observations}\n` : ''}Explained technical concepts clearly.`
+              : (prevData.technical_observations || 'Demonstrated strong React knowledge, good component design skills.'),
+            communication_observations: isP12eFbRefine
+              ? `${prevData.communication_observations ? `${prevData.communication_observations}\n` : ''}Explained technical concepts clearly.`
+              : isP12eFbInitial
+                ? 'Communication was good.'
+                : (prevData.communication_observations || ''),
+            experience_observations: prevData.experience_observations || '',
+            concerns_risks: prevData.concerns_risks || '',
+            questions_asked: prevData.questions_asked || '',
+            candidate_responses: prevData.candidate_responses || '',
+            additional_comments: prevData.additional_comments || '',
+            recommended_next_steps: prevData.recommended_next_steps || '',
+            decision: prevData.decision || (isP12eFbInitial ? 'Pass' : ''),
+            assistant_meta: {
+              interviewer_provided_fields: isP12eFbRefine
+                ? ['key_strengths', 'areas_of_improvement', 'communication_rating', 'technical_observations', 'communication_observations', 'decision']
+                : ['key_strengths', 'areas_of_improvement', 'communication_observations', 'decision'],
+              ai_summary_notes: 'Captured strictly from interviewer statements; unstated ratings remain blank.',
+              missing_mandatory_fields: [],
+              missing_optional_fields: ['Problem-Solving Rating', 'Overall Rating'],
+              follow_up_questions: [
+                'You noted strong React skills. Can you provide one specific example observed?',
+                'You have not provided a problem-solving rating yet. Would you like to add one (1–5) or skip?'
+              ],
+              pending_decision_confirmation: true
+            }
+          };
+          const fbSd12e = {
+            draft_id: prevFb.draft_id || 'draft-fb-12e',
+            module: 'interview_feedback',
+            module_label: 'Interview Feedback',
+            target_screen: 'my-interviews',
+            target_form: 'InterviewFeedbackModal',
+            action_label: 'Apply to Feedback Form',
+            mode: 'create',
+            status: isP12eFbRefine ? 'draft_edited' : 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Feedback Draft: Alice Tester (Pass)',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: mergedData
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isP12eFbRefine ? 'draft_update' : 'structured_draft',
+                input_mode: body.input_mode || 'text',
+                answer_text: isP12eFbRefine
+                  ? 'Updated communication rating to 4/5 and added clarity observation without overwriting manual edits.'
+                  : 'Prepared structured Interview Feedback draft from your observations (recommended Pass). Review in Feedback Form before saving or submitting.',
+                follow_up_questions: mergedData.assistant_meta.follow_up_questions,
+                structured_draft: fbSd12e,
+                structured_drafts: [fbSd12e],
+                navigation_links: [{ label: 'Apply to Feedback Form', screen: 'my-interviews', action: 'apply_universal_draft', module: 'interview_feedback' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isFbDraft || isFbUpdate) {
+          const fbSd = {
+            draft_id: 'draft-fb-1',
+            module: 'interview_feedback',
+            module_label: 'Interview Feedback',
+            target_screen: 'my-interviews',
+            target_form: 'InterviewFeedbackModal',
+            action_label: 'Apply to Feedback Form',
+            mode: 'create',
+            status: isFbUpdate ? 'draft_edited' : 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Feedback Draft: Alice Tester',
+            validation: { valid: true, errors: [], warnings: ['Ratings & decision stay blank for interviewer input.'] },
+            data: {
+              round_id: 1200,
+              candidate_id: 101,
+              candidate_name: 'Alice Tester',
+              overall_rating: null,
+              key_strengths: 'Focus on backend API architecture depth.',
+              communication_observations: isFbUpdate ? 'Clear and concise stakeholder communication.' : '',
+              decision: ''
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isFbUpdate ? 'draft_update' : 'structured_draft',
+                answer_text: isFbUpdate ? 'Updated communication feedback observation.' : 'Prepared structured feedback draft for Alice Tester.',
+                structured_draft: fbSd,
+                structured_drafts: [fbSd],
+                navigation_links: [{ label: 'Apply to Feedback Form', screen: 'my-interviews', action: 'apply_universal_draft', module: 'interview_feedback' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isEmailDraft || isEmailPolish) {
+          const emSd = {
+            draft_id: 'draft-email-1',
+            module: 'email_communication',
+            module_label: 'Email Communication',
+            target_screen: 'email-outbox',
+            target_form: 'PrepareEmailModal',
+            action_label: 'Apply to Email Composer',
+            mode: 'create',
+            status: isEmailPolish ? 'draft_edited' : 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Email Draft to Alice Tester',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              recipient_email: 'alice@example.com',
+              recipient_name: 'Alice Tester',
+              subject: 'Interview Invitation — Senior Backend Engineer',
+              body_text: isEmailPolish
+                ? 'Dear Alice Tester, we sincerely appreciate your time and would like to coordinate your next interview step.'
+                : 'Hi Alice Tester, we would like to coordinate your interview step.',
+              template_key: 'interview_invitation',
+              candidate_id: 101
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isEmailPolish ? 'draft_update' : 'structured_draft',
+                answer_text: isEmailPolish ? 'Refined email draft tone.' : 'Prepared Email Composer draft for Alice Tester.',
+                structured_draft: emSd,
+                structured_drafts: [emSd],
+                navigation_links: [{ label: 'Apply to Email Composer', screen: 'email-outbox', action: 'apply_universal_draft', module: 'email_communication' }],
+                agent_used: 'AssistantOrchestrator',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isFinalReportDraft) {
+          const frSd = {
+            draft_id: 'draft-fr-1',
+            module: 'final_hiring_review',
+            module_label: 'Final Hiring Review',
+            target_screen: 'final-review',
+            target_form: 'FinalHiringReviewScreen',
+            action_label: 'Apply to Final Hiring Review',
+            mode: 'create',
+            status: 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Final Hiring Report: Alice Tester',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              candidate_id: 101,
+              candidate_name: 'Alice Tester',
+              job_title: 'Senior Backend Engineer',
+              final_review_comments: 'Verified Final Hiring Report for Alice Tester: Strong fit across completed technical rounds.',
+              additional_considerations: 'Confirm notice period.'
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared Final Hiring Review report for Alice Tester.',
+                structured_draft: frSd,
+                structured_drafts: [frSd],
+                navigation_links: [{ label: 'Apply to Final Hiring Review', screen: 'final-review', action: 'apply_universal_draft', module: 'final_hiring_review', candidate_id: 101 }],
+                agent_used: 'HiringReviewAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isReportPreviewDraft) {
+          const repSd = {
+            draft_id: 'draft-rep-1',
+            module: 'analytics_reports',
+            module_label: 'Recruitment Analytics & Reports',
+            target_screen: 'reports',
+            target_form: 'ReportsScreen',
+            action_label: 'Open Analytics & Reports',
+            mode: 'preview',
+            status: 'draft_generated',
+            saved: false,
+            requires_human_action: true,
+            summary: 'Report Preview: Candidate Pipeline',
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              report_key: 'candidate_pipeline',
+              kpis: { total_candidates: 2, shortlisted: 1, scheduled_interviews: 1, selected: 0 }
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared live Recruitment Pipeline Report preview.',
+                structured_draft: repSd,
+                structured_drafts: [repSd],
+                navigation_links: [{ label: 'Open Analytics & Reports', screen: 'reports', action: 'apply_universal_draft', module: 'analytics_reports' }],
+                agent_used: 'RecruitmentMonitorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isEmptyDraftCase) {
+          const emptyJm = {
+            draft_id: 'draft-jm-empty-1',
+            module: 'job_masters',
+            target_screen: 'jobs',
+            action_label: 'Apply to Job Master',
+            mode: 'create',
+            data: {}
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'conversational_answer',
+                answer_text: 'Incomplete draft payload returned.',
+                key_points: [],
+                structured_draft: emptyJm,
+                navigation_links: [{ label: 'Apply to Job Master', screen: 'jobs', action: 'apply_job_draft' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isAltJobCreate) {
+          const altJm = {
+            draft_id: 'draft-jm-sr-hr-2',
+            module: 'job_masters',
+            target_screen: 'jobs',
+            action_label: 'Apply to Job Master',
+            mode: 'create',
+            saved: false,
+            requires_human_action: true,
+            suggested_fields: ['job_overview', 'job_description'],
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              job_title: 'Senior HR Partner',
+              department: 'People Team',
+              job_overview: 'Partner with department heads on organizational design.',
+              job_description: 'Suggested description for Senior HR Partner.',
+              key_responsibilities: ['Lead talent strategy'],
+              required_skills: ['People Analytics'],
+              required_qualifications: ["Bachelor's degree"],
+              status: 'active'
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: "Prepared an editable Job Master draft for 'Senior HR Partner' (People Team).",
+                key_points: ['Job Title: Senior HR Partner'],
+                structured_draft: altJm,
+                structured_drafts: [altJm],
+                navigation_links: [{ label: 'Apply to Job Master', screen: 'jobs', action: 'apply_job_draft' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (isHrManagerCompound) {
+          const jmDraft = {
+            draft_id: 'draft-jm-hr-1',
+            module: 'job_masters',
+            target_screen: 'jobs',
+            action_label: 'Apply to Job Master',
+            mode: 'create',
+            existing_job_id: null,
+            saved: false,
+            requires_human_action: true,
+            suggested_fields: ['job_overview', 'job_description', 'key_responsibilities', 'required_skills', 'required_qualifications'],
+            validation: { valid: true, errors: [], warnings: ['Location was not specified—left blank for HR review.'] },
+            data: {
+              job_title: 'HR Manager',
+              department: 'Human Resources',
+              employment_type: '',
+              location: '',
+              min_experience: 5,
+              max_experience: 8,
+              job_overview: 'Lead HR operations, talent acquisition, and employee relations.',
+              job_description: 'Suggested Job Description for HR Manager (Human Resources).',
+              key_responsibilities: ['Lead employee lifecycle and compliance programs'],
+              required_skills: ['HR Operations', 'Employee Relations', 'Compliance'],
+              preferred_skills: ['HRIS'],
+              required_qualifications: ["Bachelor's degree in HR or related field"],
+              preferred_qualifications: [],
+              additional_requirements: '',
+              status: 'active'
+            }
+          };
+          const wfDraft = {
+            draft_id: 'draft-wf-hr-1',
+            module: 'workflows',
+            target_screen: 'workflows',
+            mode: 'create',
+            job_master_id: null,
+            job_title: 'HR Manager',
+            round_count: 3,
+            saved: false,
+            requires_human_action: true,
+            validation: { valid: true, errors: [], warnings: [] },
+            data: {
+              name: 'HR Manager Interview Workflow',
+              description: '3-round workflow for HR Manager.',
+              job_master_id: null,
+              status: 'inactive',
+              rounds: [
+                { sequence_order: 1, round_name: 'Initial HR Screening', interview_type: 'HR Screening', duration_minutes: 30, description: 'Screen alignment', interviewer_instructions: 'Check basics', min_passing_criteria: 'Pass', is_mandatory: true, approval_required: true, decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review'] },
+                { sequence_order: 2, round_name: 'HR Operations & Compliance Assessment', interview_type: 'Project / Domain Discussion', duration_minutes: 45, description: 'Compliance review', interviewer_instructions: 'Probe compliance', min_passing_criteria: 'Strong operational bar', is_mandatory: true, approval_required: true, decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review'] },
+                { sequence_order: 3, round_name: 'Leadership & Final Culture Fit Interview', interview_type: 'Final Management Round', duration_minutes: 45, description: 'Leadership alignment', interviewer_instructions: 'Evaluate culture & leadership', min_passing_criteria: 'Leadership sign-off', is_mandatory: true, approval_required: true, decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review'] }
+              ]
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: "Prepared an editable Job Master draft for 'HR Manager' (Human Resources) along with a 3-round workflow draft (Draft – Not Saved).",
+                key_points: ['Job Title: HR Manager', 'Round 1: Initial HR Screening'],
+                structured_draft: jmDraft,
+                structured_drafts: [jmDraft, wfDraft],
+                navigation_links: [
+                  { label: 'Apply to Job Master', screen: 'jobs', action: 'apply_job_draft' },
+                  { label: 'Open in Workflow Builder', screen: 'workflows', action: 'apply_workflow_draft' }
+                ],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator',
+                input_mode: body.input_mode || 'text'
+              }
+            })
+          };
+        }
+
+        if (isOpenAssignQ) {
+          const hrJob = jobMastersStore.find((j) => (j.job_title || '').toLowerCase() === 'hr manager');
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'suggested_action',
+                answer_text: `No interview assignments found for '${hrJob?.job_title || 'HR Manager'}'.`,
+                key_points: [],
+                structured_draft: null,
+                navigation_links: [{ label: 'Open Interview Assignments', screen: 'assignments', job_master_id: hrJob?.id || null, job_title: hrJob?.job_title || 'HR Manager' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator',
+                input_mode: body.input_mode || 'text'
+              }
+            })
+          };
+        }
+
+        if (isAmbiguousWf) {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'follow_up_question',
+                answer_text: 'Which job role should I draft an interview workflow for, and how many rounds do you need?',
+                key_points: [],
+                follow_up_questions: ['Create a three-round interview workflow for Senior Full Stack Engineer'],
+                needs_clarification: true,
+                structured_draft: null,
+                draft_preview: null,
+                navigation_links: [],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator',
+                input_mode: body.input_mode || 'text'
+              }
+            })
+          };
+        }
+
+        if (isActionableCreate || isChangeRound2 || isAddTech) {
+          const prevRounds = Array.isArray(body.active_draft?.data?.rounds) ? body.active_draft.data.rounds : [];
+          let nextRounds = prevRounds;
+          if (isActionableCreate) {
+            nextRounds = [
+              {
+                sequence_order: 1,
+                round_name: 'HR Screening',
+                interview_type: 'HR Screening',
+                duration_minutes: 30,
+                description: 'Initial HR alignment and communication screen.',
+                interviewer_instructions: 'Verify role interest and baseline alignment.',
+                min_passing_criteria: 'Clear alignment and communication.',
+                is_mandatory: true,
+                approval_required: true,
+                allow_multiple_interviewers: false,
+                scoring_enabled: false,
+                written_feedback_mandatory: true,
+                decision_mandatory: true,
+                decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+              },
+              {
+                sequence_order: 2,
+                round_name: 'Functional Interview',
+                interview_type: 'Project / Domain Discussion',
+                duration_minutes: 45,
+                description: 'Deep dive into functional skills.',
+                interviewer_instructions: 'Probe project ownership.',
+                min_passing_criteria: 'Demonstrated functional mastery.',
+                is_mandatory: true,
+                approval_required: true,
+                allow_multiple_interviewers: false,
+                scoring_enabled: false,
+                written_feedback_mandatory: true,
+                decision_mandatory: true,
+                decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+              },
+              {
+                sequence_order: 3,
+                round_name: 'Management Round',
+                interview_type: 'Final Management Round',
+                duration_minutes: 45,
+                description: 'Leadership and executive panel.',
+                interviewer_instructions: 'Assess strategic fit.',
+                min_passing_criteria: 'Executive leadership sign-off.',
+                is_mandatory: true,
+                approval_required: true,
+                allow_multiple_interviewers: false,
+                scoring_enabled: false,
+                written_feedback_mandatory: true,
+                decision_mandatory: true,
+                decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+              }
+            ];
+          } else if (isChangeRound2 && prevRounds.length >= 2) {
+            nextRounds = prevRounds.map((r, i) => (i === 1 ? { ...r, duration_minutes: 60 } : r));
+          } else if (isAddTech) {
+            const copy = [...prevRounds];
+            copy.splice(Math.max(0, copy.length - 1), 0, {
+              sequence_order: copy.length,
+              round_name: 'Technical Assessment',
+              interview_type: 'Coding / Practical Assessment',
+              duration_minutes: 60,
+              description: 'Hands-on technical evaluation.',
+              interviewer_instructions: 'Assess practical problem solving.',
+              min_passing_criteria: 'Practical execution passes bar.',
+              is_mandatory: true,
+              approval_required: true,
+              allow_multiple_interviewers: false,
+              scoring_enabled: false,
+              written_feedback_mandatory: true,
+              decision_mandatory: true,
+              decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+            });
+            nextRounds = copy.map((r, i) => ({ ...r, sequence_order: i + 1 }));
+          }
+          const jobObj = [master1, master2].find((j) => Number(j.id) === Number(body.job_master_id || 1)) || master1;
+          const wfPayload = {
+            name: body.active_draft?.data?.name || `${jobObj?.job_title || 'Senior Full Stack Engineer'} Interview Workflow`,
+            description: body.active_draft?.data?.description || 'Structured interview workflow generated by Assistant.',
+            job_master_id: body.active_draft?.data?.job_master_id ?? jobObj?.id ?? 1,
+            status: 'inactive',
+            rounds: nextRounds
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: isActionableCreate ? 'structured_draft' : 'draft_update',
+                answer_text: isActionableCreate
+                  ? `Populated ${nextRounds.length}-round draft in Workflow Builder (Draft – Not Saved).`
+                  : `Updated Workflow Builder draft (${nextRounds.length} rounds, Draft – Not Saved).`,
+                key_points: nextRounds.map((r, i) => `Round ${i + 1}: ${r.round_name} (${r.duration_minutes} min)`),
+                follow_up_questions: ['Show me the complete workflow.'],
+                needs_clarification: false,
+                structured_draft: {
+                  draft_id: body.active_draft?.draft_id || 'draft-wf-ui-1',
+                  module: 'workflows',
+                  target_screen: 'workflows',
+                  mode: 'create',
+                  job_master_id: wfPayload.job_master_id,
+                  job_title: jobObj?.job_title || 'Senior Full Stack Engineer',
+                  round_count: nextRounds.length,
+                  saved: false,
+                  requires_human_action: true,
+                  validation: { valid: true, errors: [], warnings: [] },
+                  data: wfPayload
+                },
+                draft_preview: null,
+                navigation_links: [{ label: 'Open in Workflow Builder', screen: 'workflows' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator',
+                input_mode: body.input_mode || 'text'
+              }
+            })
+          };
+        }
+
+        if (isShowWf) {
+          const curRounds = body.active_draft?.data?.rounds || [];
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'conversational_answer',
+                answer_text: `Current workflow draft '${body.active_draft?.data?.name}' (Draft – Not Saved): ${curRounds.length} round(s).`,
+                key_points: curRounds.map((r, i) => `Round ${i + 1}: ${r.round_name} (${r.duration_minutes} min)`),
+                follow_up_questions: [],
+                structured_draft: null,
+                draft_preview: null,
+                navigation_links: [{ label: 'Open Interview Workflow', screen: 'workflows' }],
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator',
+                input_mode: body.input_mode || 'text'
+              }
+            })
+          };
+        }
+
         const reply = {
           conversation_id: 8001,
-          answer_text: `Pipeline currently tracks ${sampleCandidates.length} candidates across 2 active jobs.`,
-          key_points: ['1 completed interview awaiting feedback.', '1 candidate ready for review.'],
+          response_type: 'conversational_answer',
+          answer_text: isLegacyDraft
+            ? 'Prepared a 3-round draft interview workflow preview for Senior Full Stack Engineer. Nothing has been saved.'
+            : `Pipeline currently tracks ${sampleCandidates.length} candidates across 2 active jobs.`,
+          key_points: isLegacyDraft
+            ? ['Round 1: Screening (30 min)', 'Round 2: Technical Interview (60 min)']
+            : ['1 completed interview awaiting feedback.', '1 candidate ready for review.'],
+          follow_up_questions: ['Suggest tailored interview questions'],
+          draft_preview: isLegacyDraft
+            ? { kind: 'interview_workflow_draft', title: 'Draft Workflow Preview: Senior Full Stack Engineer', saved: false, requires_human_action: true }
+            : null,
+          structured_draft: null,
           navigation_links: [{ label: 'Open Candidates', screen: 'candidates' }],
           agent_used: 'RecruitmentMonitorAgent',
-          model_used: 'deterministic-orchestrator'
+          model_used: 'gemini-3.5-flash-lite',
+          input_mode: body.input_mode || 'text'
         };
         return { ok: true, json: async () => ({ success: true, reply }) };
       }
@@ -2130,14 +3617,19 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
           (r.interviewers || []).some((iv) => iv.interviewer_user_id === 'user-uuid-1')
         );
         const todayStr = new Date().toISOString().slice(0, 10);
-        const enriched = myList.map((r) => ({
-          ...r,
-          viewer_date: r.interview_date,
-          viewer_start_time: r.start_time,
-          viewer_end_time: r.end_time,
-          viewer_timezone: r.timezone || 'UTC',
-          has_preparation_notes: Boolean(prepNotesStore[`${r.id}:user-uuid-1`]?.notes)
-        }));
+        const enriched = myList.map((r) => {
+          const fbEntry = feedbackStore.find((f) => f.interview_round_id === r.id && f.interviewer_user_id === 'user-uuid-1');
+          return {
+            ...r,
+            viewer_date: r.interview_date,
+            viewer_start_time: r.start_time,
+            viewer_end_time: r.end_time,
+            viewer_timezone: r.timezone || 'UTC',
+            has_preparation_notes: Boolean(prepNotesStore[`${r.id}:user-uuid-1`]?.notes),
+            my_feedback_id: fbEntry ? fbEntry.id : null,
+            my_feedback_status: fbEntry ? fbEntry.status : 'Pending'
+          };
+        });
         return {
           ok: true,
           json: async () => ({
@@ -2537,13 +4029,13 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
             },
             ...(activeBackendRole === ROLES.SUPER_ADMIN
               ? {
-                  system_overview: {
-                    users_summary: [{ role: 'super_admin', is_active: 1, cnt: 1 }],
-                    email_outbox_summary: { Simulated: 1 },
-                    email_provider: { mode: 'development' },
-                    audit_logs_total: 12
-                  }
+                system_overview: {
+                  users_summary: [{ role: 'super_admin', is_active: 1, cnt: 1 }],
+                  email_outbox_summary: { Simulated: 1 },
+                  email_provider: { mode: 'development' },
+                  audit_logs_total: 12
                 }
+              }
               : {})
           })
         };
@@ -4574,5 +6066,2533 @@ describe('Supabase Auth flows, RBAC roles (Super Admin, Admin, Interviewer), and
     await flush();
     expect(container.textContent).toContain('Feedback & Approval Center');
     expect(container.textContent).not.toContain('Final Review Candidates');
+  });
+
+  test('Phase 12A User Role Master creates, duplicates, views, deactivates roles, integrates read-only permissions into User Management, and blocks non-Super-Admins', async () => {
+    activeBackendRole = ROLES.SUPER_ADMIN;
+    mockAuthState.session = fakeSession;
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/role-master']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    // Super Admin sees User Role Master and built-in roles
+    expect(container.textContent).toContain('User Role Master');
+    expect(container.textContent).toContain('Super Admin');
+    expect(container.textContent).toContain('Admin / HR');
+    expect(container.textContent).toContain('Interviewer / User');
+    expect(container.textContent).toContain('Approver');
+
+    // Open Create Role modal and verify all 16 existing permissions are selectable checkboxes
+    const createRoleBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Create Role')
+    );
+    await act(async () => {
+      createRoleBtn.click();
+    });
+    const permCheckboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
+    expect(permCheckboxes.length).toBe(ALL_PERMISSIONS.length);
+
+    setInputValue(container.querySelector('#rm-role-name'), 'Talent Operations');
+    const descEl = container.querySelector('#rm-role-desc');
+    const descSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    descSetter.call(descEl, 'Manages job templates and candidate shortlisting.');
+    descEl.dispatchEvent(new Event('input', { bubbles: true }));
+    descEl.dispatchEvent(new Event('change', { bubbles: true }));
+
+    // Check manage_jobs and shortlist_candidates
+    await act(async () => {
+      permCheckboxes[2].click(); // manage_jobs
+      permCheckboxes[4].click(); // shortlist_candidates
+    });
+
+    const submitRoleBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+      b.textContent.includes('Create Role')
+    );
+    await act(async () => {
+      submitRoleBtn.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Talent Operations');
+    expect(container.textContent).toContain('talent_operations');
+
+    // Duplicate the newly created role
+    const dupButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Duplicate'
+    );
+    await act(async () => {
+      dupButtons[dupButtons.length - 1].click();
+    });
+    const submitDupBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+      b.textContent.includes('Create Duplicate Role')
+    );
+    await act(async () => {
+      submitDupBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Talent Operations (Copy)');
+
+    // Deactivate the duplicated role via confirmation modal
+    const deactButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Deactivate'
+    );
+    await act(async () => {
+      deactButtons[deactButtons.length - 1].click();
+    });
+    const confirmDeactBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Deactivate Role')
+    );
+    await act(async () => {
+      confirmDeactBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Inactive');
+
+    // Navigate to User Management -> Add User modal shows active Talent Operations role & read-only permissions
+    const userMgmtNav = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('User Management')
+    );
+    await act(async () => {
+      userMgmtNav.click();
+    });
+    await flush();
+
+    const addUserBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Add User')
+    );
+    await act(async () => {
+      addUserBtn.click();
+    });
+    const roleSelect = container.querySelector('#um-role');
+    const optionValues = Array.from(roleSelect.options).map((o) => o.value);
+    expect(optionValues).toContain('talent_operations');
+    expect(optionValues).not.toContain('talent_operations_copy');
+    expect(container.textContent).toContain('Role Permissions — Read-Only');
+    // All permission checkboxes inside User Management assignment modal are read-only (disabled)
+    const userModalPermBoxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
+    expect(userModalPermBoxes.length).toBe(ALL_PERMISSIONS.length);
+    expect(userModalPermBoxes.every((cb) => cb.disabled)).toBe(true);
+
+    // Non-Super-Admin (Admin / HR) cannot see User Role Master or access /role-master
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    activeBackendRole = ROLES.ADMIN;
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/role-master']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+    expect(container.textContent).not.toContain('User Role Master');
+    expect(container.textContent).not.toContain('Create Role');
+  });
+
+  test('Phase 12B Central Assistant supports contextual drawer, editable voice input without auto-submit, retry on error, clear conversation, and text fallback', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+
+    // Mock browser SpeechRecognition
+    let recInstance = null;
+    class FakeSpeechRecognition {
+      constructor() {
+        this.continuous = false;
+        this.interimResults = false;
+        this.lang = 'en-US';
+        this.onstart = null;
+        this.onresult = null;
+        this.onerror = null;
+        this.onend = null;
+        recInstance = this;
+      }
+      start() {
+        if (this.onstart) this.onstart();
+      }
+      stop() {
+        if (this.onend) this.onend();
+      }
+      abort() {
+        if (this.onend) this.onend();
+      }
+    }
+    window.webkitSpeechRecognition = FakeSpeechRecognition;
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/jobs']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      // Contextual entry point "Ask Assistant" button is present on Job Master page
+      const openDrawerBtn = container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]');
+      expect(openDrawerBtn).toBeTruthy();
+      await act(async () => {
+        openDrawerBtn.click();
+      });
+      await flush();
+
+      expect(container.textContent).toContain('Contextual chat & voice support for Job Master');
+      expect(container.textContent).toContain('Draft an interview workflow for Senior Full Stack Engineer');
+
+      // Start voice input -> populates editable textarea WITHOUT auto-submitting
+      const micBtn = container.querySelector('button[aria-label="Start voice input"]');
+      expect(micBtn).toBeTruthy();
+      await act(async () => {
+        micBtn.click();
+      });
+      expect(container.textContent).toContain('Listening...');
+
+      await act(async () => {
+        recInstance.onresult({
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: 'Draft an interview workflow' } }]
+        });
+      });
+
+      const chatInput = container.querySelector('textarea[aria-label="Assistant message input"]');
+      expect(chatInput.value).toBe('Draft an interview workflow');
+      // Must NOT auto-submit recognized speech
+      expect(container.textContent).not.toContain('Preview Only — Not Saved');
+
+      // User manually edits recognized text before sending
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      await act(async () => {
+        taSetter.call(chatInput, 'Draft an interview workflow for Senior Full Stack Engineer');
+        chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+        chatInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      // Simulate transient API failure -> error banner + Retry button works
+      global.__failNextAssistantChat = true;
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+      expect(container.textContent).toContain('Simulated Gemini API error');
+
+      const retryBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Retry'
+      );
+      expect(retryBtn).toBeTruthy();
+      await act(async () => {
+        retryBtn.click();
+      });
+      await flush();
+
+      expect(container.textContent).toContain('Preview Only — Not Saved');
+      expect(container.textContent).toContain('Voice input');
+
+      // Clear conversation opens confirmation dialog and resets messages on confirm
+      const clearBtn = container.querySelector('button[aria-label="Clear conversation"]');
+      await act(async () => {
+        clearBtn.click();
+      });
+      await flush();
+      expect(container.querySelector('[role="dialog"][aria-label="Confirm clear conversation"]')).toBeTruthy();
+      expect(container.textContent).toContain('Clear this conversation?');
+      // Messages remain until confirmed
+      expect(container.textContent).toContain('Preview Only — Not Saved');
+      const confirmClearBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Confirm Clear')
+      );
+      await act(async () => {
+        confirmClearBtn.click();
+      });
+      await flush();
+      expect(container.textContent).not.toContain('Preview Only — Not Saved');
+
+      // Handle microphone permission denial gracefully
+      await act(async () => {
+        container.querySelector('button[aria-label="Start voice input"]').click();
+      });
+      await act(async () => {
+        recInstance.onerror({ error: 'not-allowed' });
+      });
+      expect(container.textContent).toContain('Microphone permission was denied');
+    } finally {
+      delete window.webkitSpeechRecognition;
+    }
+
+    // Unsupported browser gracefully renders text-only fallback
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+    const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      chatTab.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Text-only mode');
+  });
+
+  test('Phase 12B Correction: Actionable Assistant populates Workflow Builder, syncs manual & chat edits, discards, and saves manually', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+    const getWfCount = async () => {
+      const res = await global.fetch('http://localhost:8003/api/workflows', {
+        headers: { Authorization: 'Bearer tok' }
+      });
+      const json = await res.json();
+      return (json.workflows || []).length;
+    };
+    const wfCountBefore = await getWfCount();
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    // Switch to Ask Hiring Assistant tab
+    const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      chatTab.click();
+    });
+    await flush();
+
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const sendChat = async (msg) => {
+      const input = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(input, msg);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+    };
+
+    // 1) Missing info triggers follow-up question without creating draft
+    await sendChat('Draft an interview workflow');
+    expect(container.textContent).toContain('Which job role should I draft');
+    expect(container.querySelector('#wf-name-input')).toBeNull();
+
+    // 2) Create 3-round workflow -> automatically navigates/populates Workflow Builder + opens drawer
+    await sendChat(
+      'Create a three-round interview workflow for Senior Full Stack Engineer. Include HR Screening, Functional Interview and Management Round.'
+    );
+    expect(container.textContent).toContain('Draft – Not Saved');
+    const wfNameInput = container.querySelector('#wf-name-input');
+    expect(wfNameInput).toBeTruthy();
+    expect(wfNameInput.value).toContain('Interview Workflow');
+    expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('HR Screening');
+    expect(container.querySelector('input[aria-label="Round 2 name"]').value).toBe('Functional Interview');
+    expect(container.querySelector('input[aria-label="Round 3 name"]').value).toBe('Management Round');
+    expect(await getWfCount()).toBe(wfCountBefore);
+
+    // 3) Manually edit Round 1 name in Workflow Builder
+    const r1Input = container.querySelector('input[aria-label="Round 1 name"]');
+    const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await act(async () => {
+      inSetter.call(r1Input, 'People & HR Alignment');
+      r1Input.dispatchEvent(new Event('input', { bubbles: true }));
+      r1Input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Manual edits synced');
+
+    // 4) Unrelated chat response leaves manual edit intact
+    await sendChat('How many candidates are currently in the recruitment pipeline?');
+    expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('People & HR Alignment');
+
+    // 5) Chat updates Round 2 duration to 60 minutes & keeps manual Round 1 edit
+    await sendChat('Change Round 2 duration to 60 minutes.');
+    expect(container.querySelector('input[aria-label="Round 2 duration"]').value).toBe('60');
+    expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('People & HR Alignment');
+
+    // 6) Chat adds technical assessment before final round -> 4 editable rounds appear
+    await sendChat('Add a technical assessment before the final round.');
+    expect(container.querySelector('input[aria-label="Round 3 name"]').value).toBe('Technical Assessment');
+    expect(container.querySelector('input[aria-label="Round 4 name"]').value).toBe('Management Round');
+
+    // 7) Chat summarizes complete live workflow without overwriting draft
+    await sendChat('Show me the complete workflow.');
+    expect(container.textContent).toContain('4 round(s)');
+    expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('People & HR Alignment');
+
+    // 8) Manual reorder (Move Round 3 up -> Technical Assessment becomes Round 2) & manual remove Round 4
+    const moveUp3 = container.querySelector('button[aria-label="Move round 3 up"]');
+    await act(async () => {
+      moveUp3.click();
+    });
+    expect(container.querySelector('input[aria-label="Round 2 name"]').value).toBe('Technical Assessment');
+    expect(await getWfCount()).toBe(wfCountBefore);
+
+    // 9) Discard Draft opens confirmation and clears unsaved draft cleanly without DB save
+    const closeDrawerBtn = container.querySelector('button[aria-label="Close Assistant Drawer"]');
+    if (closeDrawerBtn) {
+      await act(async () => {
+        closeDrawerBtn.click();
+      });
+    }
+    const discardBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Discard Draft'
+    );
+    await act(async () => {
+      discardBtn.click();
+    });
+    await flush();
+    const confirmDiscardBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Discard Draft'
+    );
+    await act(async () => {
+      confirmDiscardBtns[confirmDiscardBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.querySelector('#wf-name-input')).toBeNull();
+    expect(await getWfCount()).toBe(wfCountBefore);
+
+    // 10) Recreate via drawer Assistant, manually add round, then Save as Draft via explicit human action
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat(
+      'Create a three-round interview workflow for Senior Full Stack Engineer. Include HR Screening, Functional Interview and Management Round.'
+    );
+    const addRoundBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Add Round')
+    );
+    await act(async () => {
+      addRoundBtn.click();
+    });
+    expect(container.querySelector('input[aria-label="Round 4 name"]')).toBeTruthy();
+    const removeRound4 = container.querySelector('button[aria-label="Remove round 4"]');
+    await act(async () => {
+      removeRound4.click();
+    });
+    expect(container.querySelector('input[aria-label="Round 4 name"]')).toBeNull();
+    expect(await getWfCount()).toBe(wfCountBefore);
+
+    const saveDraftBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Save as Draft')
+    );
+    await act(async () => {
+      saveDraftBtn.click();
+    });
+    await flush();
+    expect(await getWfCount()).toBe(wfCountBefore + 1);
+  });
+
+  test('Phase 12B End-to-End: Assistant prepares HR Manager Job Master + 3-Round Workflow -> Apply -> Save -> Workflow Save -> Interview Assignment & Filter', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    // 1) Ask assistant to prepare HR Manager job + 3-round workflow
+    const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      chatTab.click();
+    });
+    await flush();
+
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const sendChat = async (msg) => {
+      const input = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(input, msg);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+    };
+
+    await sendChat('Create an HR Manager job with Human Resources department and prepare a three-round interview workflow.');
+    expect(container.textContent).not.toContain('placeholder dummy data');
+    expect(container.textContent).toContain('Job Master Draft: HR Manager (Human Resources)');
+
+    // 2) Click "Apply to Job Master" -> navigates to real Job Master form pre-populated & editable
+    const applyJobBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Apply to Job Master'
+    );
+    expect(applyJobBtn).toBeTruthy();
+    await act(async () => {
+      applyJobBtn.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Draft – Not Saved');
+    expect(container.querySelector('#jm-title').value).toBe('HR Manager');
+    expect(container.querySelector('#jm-dept').value).toBe('Human Resources');
+
+    // Manual edit preserved before saving
+    const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await act(async () => {
+      const locInput = container.querySelector('#jm-location');
+      inSetter.call(locInput, 'Remote');
+      locInput.dispatchEvent(new Event('input', { bubbles: true }));
+      locInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // 3) Click "Save Job Master" -> persists to DB & shows Saved Job view + Workflow Draft Not Saved banner
+    const saveJmBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+      b.textContent.includes('Save Job Master')
+    );
+    await act(async () => {
+      saveJmBtn.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Saved Job #');
+    expect(container.textContent).toContain('HR Manager');
+    expect(container.textContent).toContain('Workflow Draft – Not Saved');
+
+    // 4) Open staged workflow draft in Workflow Builder -> verify exact 3 HR Manager rounds & manually save/activate
+    const openWfBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Open in Workflow Builder'
+    );
+    await act(async () => {
+      openWfBtn.click();
+    });
+    await flush();
+
+    expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('Initial HR Screening');
+    expect(container.querySelector('input[aria-label="Round 2 name"]').value).toBe('HR Operations & Compliance Assessment');
+    expect(container.querySelector('input[aria-label="Round 3 name"]').value).toBe('Leadership & Final Culture Fit Interview');
+
+    const revActBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Review & Activate')
+    );
+    await act(async () => {
+      revActBtn.click();
+    });
+    await flush();
+    const confirmActBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Confirm & Activate Workflow')
+    );
+    await act(async () => {
+      confirmActBtn.click();
+    });
+    await flush();
+
+    // 5) Open assistant drawer -> "Open interview assignments for HR Manager." -> click "Open Interview Assignments"
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Open interview assignments for HR Manager.');
+    const openAssignBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Open Interview Assignments'
+    );
+    await act(async () => {
+      openAssignBtn.click();
+    });
+    await flush();
+
+    // Shows clear job-filtered empty state rather than unrelated jobs or fake data
+    expect(container.textContent).toContain('No interview assignments found for HR Manager');
+    expect(container.textContent).toContain('Please select a candidate, assign an interviewer and schedule an interview.');
+
+    // 6) Open Assign & Schedule Interview creator -> verifies missing candidate warning cleanly when 0 HR Manager candidates exist
+    const createAssignBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Assign & Schedule Interview')
+    );
+    await act(async () => {
+      createAssignBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("No candidates are associated with 'HR Manager' yet.");
+  });
+
+  test('Critical Bug Fix: Assistant Job Draft populates Job Master form across navigation, reload/history, protects manual edits, and rejects empty drafts', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+
+    // 1) Pre-seed persisted conversation history WITHOUT any client memory state -> simulates page refresh / clicking historical message button
+    const historyResp = {
+      id: 9001,
+      title: 'HR Manager Setup',
+      messages: [
+        {
+          id: 1,
+          sender: 'user',
+          question: 'Prepare an HR Manager job and three-round interview workflow.'
+        },
+        {
+          id: 2,
+          sender: 'assistant',
+          answer_text: "Prepared an editable Job Master draft for 'HR Manager' (Human Resources) along with a 3-round workflow draft (Draft – Not Saved).",
+          structured: {
+            response_type: 'structured_draft',
+            structured_draft: {
+              draft_id: 'draft-jm-hist-1',
+              module: 'job_masters',
+              target_screen: 'jobs',
+              action_label: 'Apply to Job Master',
+              mode: 'create',
+              suggested_fields: ['job_overview', 'job_description', 'key_responsibilities', 'required_skills', 'required_qualifications'],
+              validation: { valid: true, errors: [], warnings: ['Location was not specified—left blank for HR review.'] },
+              data: {
+                job_title: 'HR Manager',
+                department: 'Human Resources',
+                employment_type: 'Full-Time',
+                location: '',
+                min_experience: 5,
+                max_experience: 8,
+                job_overview: 'Lead HR strategy and operations.',
+                job_description: 'Full HR Manager description for Human Resources.',
+                key_responsibilities: ['Manage employee lifecycle and labor compliance'],
+                required_skills: ['Employee Relations', 'HRIS'],
+                required_qualifications: ["Bachelor's degree in HR"]
+              }
+            },
+            structured_drafts: [
+              {
+                draft_id: 'draft-jm-hist-1',
+                module: 'job_masters',
+                target_screen: 'jobs',
+                action_label: 'Apply to Job Master',
+                mode: 'create',
+                suggested_fields: ['job_overview', 'job_description'],
+                validation: { valid: true, errors: [], warnings: [] },
+                data: {
+                  job_title: 'HR Manager',
+                  department: 'Human Resources',
+                  employment_type: 'Full-Time',
+                  location: '',
+                  min_experience: 5,
+                  max_experience: 8,
+                  job_overview: 'Lead HR strategy and operations.',
+                  job_description: 'Full HR Manager description for Human Resources.',
+                  key_responsibilities: ['Manage employee lifecycle and labor compliance'],
+                  required_skills: ['Employee Relations', 'HRIS'],
+                  required_qualifications: ["Bachelor's degree in HR"]
+                }
+              },
+              {
+                draft_id: 'draft-wf-hist-1',
+                module: 'workflows',
+                target_screen: 'workflows',
+                mode: 'create',
+                round_count: 3,
+                data: {
+                  name: 'HR Manager Interview Workflow',
+                  rounds: [
+                    { sequence_order: 1, round_name: 'Initial HR Screening', interview_type: 'HR Screening', duration_minutes: 30 },
+                    { sequence_order: 2, round_name: 'HR Operations & Compliance Assessment', interview_type: 'Project / Domain Discussion', duration_minutes: 45 },
+                    { sequence_order: 3, round_name: 'Leadership & Final Culture Fit Interview', interview_type: 'Final Management Round', duration_minutes: 45 }
+                  ]
+                }
+              }
+            ],
+            navigation_links: [{ label: 'Open Job Master', screen: 'jobs', action: 'apply_job_draft' }]
+          }
+        }
+      ]
+    };
+
+    const origFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (String(url).includes('/api/assistant/conversations')) {
+        return { ok: true, json: async () => ({ success: true, conversations: [historyResp] }) };
+      }
+      return origFetch(url, opts);
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/assistant']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Ask Hiring Assistant')
+      );
+      await act(async () => {
+        chatTab.click();
+      });
+      await flush();
+
+      // 2) Click "Open Job Master" from persisted history message -> populates form immediately with all schema fields
+      const openJmBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Open Job Master'
+      );
+      expect(openJmBtn).toBeTruthy();
+      await act(async () => {
+        openJmBtn.click();
+      });
+      await flush();
+
+      expect(container.textContent).toContain('Draft successfully applied. Please review and edit the job details before saving.');
+      expect(container.textContent).toContain('Draft – Not Saved');
+      expect(container.querySelector('#jm-title').value).toBe('HR Manager');
+      expect(container.querySelector('#jm-dept').value).toBe('Human Resources');
+      expect(container.querySelector('#jm-employment-type').value).toBe('Full-Time');
+      expect(container.querySelector('#jm-min-exp').value).toBe('5');
+      expect(container.querySelector('#jm-max-exp').value).toBe('8');
+      expect(container.querySelector('#jm-overview').value).toBe('Lead HR strategy and operations.');
+      expect(container.querySelector('#jm-desc').value).toBe('Full HR Manager description for Human Resources.');
+      expect(container.querySelector('input[aria-label="Required Skills item 1"]').value).toBe('Employee Relations');
+
+      // 3) Edit Job Title manually, navigate away, then return to Job Master -> draft + manual edit survive navigation & refresh storage
+      const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      await act(async () => {
+        const titleInput = container.querySelector('#jm-title');
+        inSetter.call(titleInput, 'HR Manager - Corporate');
+        titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+        titleInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      const dashNav = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Executive Dashboard')
+      );
+      await act(async () => {
+        dashNav.click();
+      });
+      await flush();
+
+      const jobsNav = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Job Master')
+      );
+      await act(async () => {
+        jobsNav.click();
+      });
+      await flush();
+      expect(container.querySelector('#jm-title').value).toBe('HR Manager - Corporate');
+
+      // 4) New incoming assistant draft does NOT overwrite manual edits silently; prompts user first, and Cancel keeps manual edits
+      await act(async () => {
+        container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+      });
+      await flush();
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      const sendChat = async (msg) => {
+        const input = container.querySelector('textarea[aria-label="Assistant message input"]');
+        await act(async () => {
+          taSetter.call(input, msg);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+          b.textContent.includes('Ask')
+        );
+        await act(async () => {
+          askBtn.click();
+        });
+        await flush();
+      };
+
+      await sendChat('Create a Senior HR Partner job master.');
+      expect(container.textContent).toContain('Replace unsaved manual edits');
+      const cancelReplaceBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Cancel'
+      );
+      await act(async () => {
+        cancelReplaceBtn.click();
+      });
+      await flush();
+      expect(container.querySelector('#jm-title').value).toBe('HR Manager - Corporate');
+
+      // 5) Empty draft payload cannot falsely claim success or overwrite manual form
+      await sendChat('Check empty job draft payload');
+      const applyEmptyBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+        b.textContent.trim() === 'Apply to Job Master'
+      );
+      await act(async () => {
+        applyEmptyBtns[applyEmptyBtns.length - 1].click();
+      });
+      await flush();
+      expect(container.textContent).toContain('empty or incomplete');
+      expect(container.querySelector('#jm-title').value).toBe('HR Manager - Corporate');
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  test('Universal AI Draft Integration: Role Master, User Form, Interview Assignment, Questions, Feedback, Email Composer, Final Review & Analytics Preview populate real forms & sync edits', async () => {
+    activeBackendRole = ROLES.SUPER_ADMIN;
+    mockAuthState.session = fakeSession;
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      chatTab.click();
+    });
+    await flush();
+
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const sendChat = async (msg) => {
+      const input = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(input, msg);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+    };
+
+    // 1) User Role Master draft -> Apply -> Form populates + chat update syncs live without auto-saving
+    await sendChat('Create a Talent Operations role with manage_jobs permissions.');
+    const applyRoleBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Apply to User Role Master'
+    );
+    await act(async () => {
+      applyRoleBtn.click();
+    });
+    await flush();
+    expect(container.querySelector('#rm-role-name').value).toBe('Talent Operations');
+    expect(container.querySelector('#rm-role-desc').value).toBe('Coordinates job intake and shortlists.');
+    expect(container.textContent).toContain('Draft Applied – Not Saved');
+
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Change the role description to Leads talent operations.');
+    expect(container.querySelector('#rm-role-desc').value).toBe('Leads talent operations and shortlisting.');
+
+    // Close drawer & Role modal cleanly
+    const closeRmBtn = container.querySelector('button[aria-label="Close role modal"]');
+    if (closeRmBtn) {
+      await act(async () => {
+        closeRmBtn.click();
+      });
+    }
+
+    // 2) User Management draft -> Apply -> UserFormModal populates full_name, email, role
+    await sendChat('Add user Neha Verma neha@acme.com as Interviewer');
+    const applyUserBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to User Form'
+    );
+    await act(async () => {
+      applyUserBtns[applyUserBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.querySelector('#um-full-name').value).toBe('Neha Verma');
+    expect(container.querySelector('#um-email').value).toBe('neha@acme.com');
+    expect(container.querySelector('#um-role').value).toBe('interviewer');
+    await act(async () => {
+      container.querySelector('button[aria-label="Close modal"]').click();
+    });
+
+    // 3) Interview Assignment draft -> Apply -> Assignment Creator form opens & populates
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Prepare an interview assignment for Alice');
+    const applyAssignBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to Interview Assignment'
+    );
+    await act(async () => {
+      applyAssignBtns[applyAssignBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.querySelector('#assign-create-job')).toBeTruthy();
+    expect(container.querySelector('#assign-create-date').value).toBe('2026-12-23');
+
+    // 4) Email Communication draft -> Apply -> PrepareEmailModal opens & chat update ("Make the email more professional.") syncs
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Prepare an email for Alice regarding interview');
+    const applyEmailBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to Email Composer'
+    );
+    await act(async () => {
+      applyEmailBtns[applyEmailBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.querySelector('input[aria-label="Recipient Email"]').value).toBe('alice@example.com');
+    expect(container.querySelector('textarea[aria-label="Email Body"]').value).toContain('Hi Alice Tester');
+
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Make the email more professional.');
+    expect(container.querySelector('textarea[aria-label="Email Body"]').value).toContain('Dear Alice Tester');
+    await act(async () => {
+      container.querySelector('button[aria-label="Close email composer"]').click();
+    });
+
+    // 5) Final Hiring Review report & Analytics preview
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Generate final hiring report for Alice');
+    const applyFrBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to Final Hiring Review'
+    );
+    await act(async () => {
+      applyFrBtns[applyFrBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Verified Final Hiring Report for Alice Tester');
+
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Show pipeline report preview');
+    const applyRepBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Open Analytics & Reports'
+    );
+    await act(async () => {
+      applyRepBtns[applyRepBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Total Candidates');
+    expect(container.textContent).toContain('Draft Applied – Not Saved');
+
+    // 6) Interviewer scoped flow: Interview Questions -> Conduct Interview Prep Notes -> Feedback Form + chat sync
+    await global.fetch('http://localhost:8002/api/workflows', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'SE Hiring Loop',
+        job_master_id: 1,
+        status: 'active',
+        rounds: [
+          {
+            round_name: 'Technical Round',
+            interview_type: 'Technical Interview',
+            duration_minutes: 45,
+            interviewer_instructions: 'Focus on React hooks and testing.'
+          }
+        ]
+      })
+    });
+    await global.fetch('http://localhost:8002/api/shortlists', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id: 101, job_id: 1, status: 'Shortlisted' })
+    });
+    await global.fetch('http://localhost:8002/api/candidates/101/interview-process', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-1'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/schedule', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        interview_date: todayYmd,
+        start_time: '11:00',
+        duration_minutes: 45,
+        timezone: 'UTC',
+        interview_mode: 'Online',
+        meeting_location: 'https://meet.google.com/u12-iv'
+      })
+    });
+    activeBackendRole = ROLES.INTERVIEWER;
+    window.localStorage.clear();
+    await act(async () => {
+      root.render(
+        <MemoryRouter key="interviewer-app" initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    const intChatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      intChatTab.click();
+    });
+    await flush();
+
+    await sendChat('Suggest interview questions for Alice');
+    const applyQBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to Conduct Interview Questions'
+    );
+    await act(async () => {
+      applyQBtns[applyQBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.querySelector('#interviewer-prep-notes').value).toContain('Explain Postgres indexing choices.');
+
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Prepare structured feedback for Alice');
+    const applyFbBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent.trim() === 'Apply to Feedback Form'
+    );
+    await act(async () => {
+      applyFbBtns[applyFbBtns.length - 1].click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Interview Feedback & Evaluation');
+    expect(container.textContent).toContain('Focus on backend API architecture depth.');
+
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Add communication feedback: Clear and concise stakeholder communication.');
+    expect(container.textContent).toContain('Clear and concise stakeholder communication.');
+  });
+
+  test('Critical Repair Step 6 & Step 7: Job Master single prompt applies via universal action, preserves manual edits across chat updates, summarizes latest draft, and requires manual Save', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+    const countJobPostCalls = () =>
+      global.fetch.mock.calls.filter(
+        ([u, opts]) => String(u).includes('/api/job') && String(opts?.method || '').toUpperCase() === 'POST'
+      ).length;
+    const postCallsBefore = countJobPostCalls();
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/assistant']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Ask Hiring Assistant')
+    );
+    await act(async () => {
+      chatTab.click();
+    });
+    await flush();
+
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    const sendChat = async (msg) => {
+      const input = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(input, msg);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+    };
+
+    // Step 6: single Job Master prompt -> Apply -> form populates & zero DB record yet
+    await sendChat('Prepare a Job Master draft for HR Manager in the Human Resources department.');
+    const applyJobBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Apply to Job Master'
+    );
+    expect(applyJobBtn).toBeTruthy();
+    await act(async () => {
+      applyJobBtn.click();
+    });
+    await flush();
+
+    expect(container.querySelector('#jm-title').value).toBe('HR Manager');
+    expect(container.querySelector('#jm-dept').value).toBe('Human Resources');
+    expect(container.querySelector('main').textContent).toContain('Draft – Not Saved');
+    expect(container.querySelector('main').textContent).not.toContain('Saved Job #');
+    expect(countJobPostCalls()).toBe(postCallsBefore);
+
+    // Manual edit in location input before chat updates
+    await act(async () => {
+      const locInput = container.querySelector('#jm-location');
+      inSetter.call(locInput, 'Bengaluru (Hybrid)');
+      locInput.dispatchEvent(new Event('input', { bubbles: true }));
+      locInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    // Step 7a: Change department via drawer chat -> preserves manual location edit
+    await act(async () => {
+      container.querySelector('button[aria-label="Open Hiring Workflow Assistant"]').click();
+    });
+    await flush();
+    await sendChat('Change the department to Administration.');
+    expect(container.querySelector('#jm-dept').value).toBe('Administration');
+    expect(container.querySelector('#jm-location').value).toBe('Bengaluru (Hybrid)');
+
+    // Step 7b: "Update the job description." -> updates description & preserves dept + manual location
+    await sendChat('Update the job description.');
+    expect(container.querySelector('#jm-desc').value).toContain('policy governance');
+    expect(container.querySelector('#jm-dept').value).toBe('Administration');
+    expect(container.querySelector('#jm-location').value).toBe('Bengaluru (Hybrid)');
+
+    // Step 7c: "Show me the current draft." -> summarizes latest Administration + Bengaluru draft
+    await sendChat('Show me the current draft.');
+    expect(container.textContent).toContain('Administration');
+    expect(container.textContent).toContain('Bengaluru (Hybrid)');
+    expect(countJobPostCalls()).toBe(postCallsBefore);
+
+    // Manual Save creates 1 real DB record
+    const saveJmBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+      b.textContent.includes('Save Job Master')
+    );
+    await act(async () => {
+      saveJmBtn.click();
+    });
+    await flush();
+    expect(countJobPostCalls()).toBe(postCallsBefore + 1);
+    expect(container.textContent).toContain('Saved Job #');
+  });
+
+  test('Auth resilience: concurrent 401 storm + StrictMode + TOKEN_REFRESHED performs single-flight refresh, overrides stale Authorization header, and never triggers signOut loop', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    const staleSession = { ...fakeSession, access_token: 'expired-jwt-token' };
+    const freshSession = { ...fakeSession, access_token: 'fresh-jwt-token' };
+    mockAuthState.session = staleSession;
+
+    let refreshCount = 0;
+    mockAuthState.refreshSession.mockImplementation(async () => {
+      refreshCount += 1;
+      if (refreshCount > 1) {
+        return { data: { session: null }, error: { message: 'Invalid Refresh Token: Already Used' } };
+      }
+      await Promise.resolve();
+      mockAuthState.session = freshSession;
+      mockAuthState.listeners.forEach((cb) => cb('TOKEN_REFRESHED', freshSession));
+      return { data: { session: freshSession }, error: null };
+    });
+
+    const baseFetch = global.fetch;
+    global.fetch = jest.fn(async (url, opts = {}) => {
+      const authHdr = opts?.headers?.Authorization || opts?.headers?.authorization || '';
+      if (!authHdr || authHdr.includes('expired-jwt-token')) {
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({ detail: 'Session expired. Please sign in again.' })
+        };
+      }
+      return baseFetch(url, opts);
+    });
+
+    await act(async () => {
+      root.render(
+        <React.StrictMode>
+          <MemoryRouter initialEntries={['/email-outbox']}>
+            <App />
+          </MemoryRouter>
+        </React.StrictMode>
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(refreshCount).toBe(1);
+    expect(mockAuthState.signOut).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Email Outbox (Development Mode)');
+    expect(container.textContent).not.toContain('Unable to verify your role from the backend API');
+    expect(container.textContent).not.toContain('Restoring your ProofHire session');
+  });
+
+  test('Phase 12C AI Workflow Builder: voice workflow draft populates all fields, supports scoring/manual edits, single-round & full regeneration, draft recovery across navigation, and manual save only', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+
+    const baseFetch = global.fetch;
+    global.fetch = jest.fn(async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/api/assistant/chat') && String(opts?.method || '').toUpperCase() === 'POST') {
+        const body = JSON.parse(opts.body || '{}');
+        const q = String(body.question || '');
+        const ql = q.toLowerCase();
+
+        if (ql.includes('senior frontend developer') && ql.includes('technical assessment')) {
+          const sd = {
+            draft_id: 'draft-wf-12c-1',
+            module: 'workflows',
+            target_screen: 'workflows',
+            action_label: 'Open in Workflow Builder',
+            mode: 'create',
+            job_master_id: null,
+            job_title: 'Senior Frontend Developer',
+            round_count: 3,
+            saved: false,
+            requires_human_action: true,
+            validation: { valid: true, errors: [], warnings: ['Select an Associated Job before activation.'] },
+            data: {
+              name: 'Senior Frontend Developer Interview Workflow',
+              description: 'Structured 3-round workflow for Senior Frontend Developer.',
+              job_master_id: '',
+              status: 'inactive',
+              rounds: [
+                {
+                  localKey: 'r12c-1',
+                  sequence_order: 1,
+                  round_name: 'Technical Assessment',
+                  interview_type: 'Technical Interview',
+                  duration_minutes: 60,
+                  description: 'Assess React architecture and JavaScript fundamentals.',
+                  interviewer_instructions: 'Probe state management and browser performance.',
+                  min_passing_criteria: 'Sound frontend engineering fundamentals',
+                  is_mandatory: true,
+                  approval_required: true,
+                  allow_multiple_interviewers: false,
+                  scoring_enabled: false,
+                  min_passing_score: '',
+                  written_feedback_mandatory: true,
+                  decision_mandatory: true,
+                  decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+                },
+                {
+                  localKey: 'r12c-2',
+                  sequence_order: 2,
+                  round_name: 'Coding Round',
+                  interview_type: 'Coding / Practical Assessment',
+                  duration_minutes: 60,
+                  description: 'Live UI component coding exercise.',
+                  interviewer_instructions: 'Evaluate clean state modeling and accessibility.',
+                  min_passing_criteria: 'Clean, working accessible implementation',
+                  is_mandatory: true,
+                  approval_required: true,
+                  allow_multiple_interviewers: false,
+                  scoring_enabled: false,
+                  min_passing_score: '',
+                  written_feedback_mandatory: true,
+                  decision_mandatory: true,
+                  decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+                },
+                {
+                  localKey: 'r12c-3',
+                  sequence_order: 3,
+                  round_name: 'Final Managerial Discussion',
+                  interview_type: 'Final Management Round',
+                  duration_minutes: 45,
+                  description: 'Ownership, team mentoring, and product delivery alignment.',
+                  interviewer_instructions: 'Evaluate stakeholder communication.',
+                  min_passing_criteria: 'Strong ownership and team fit',
+                  is_mandatory: true,
+                  approval_required: true,
+                  allow_multiple_interviewers: false,
+                  scoring_enabled: false,
+                  min_passing_score: '',
+                  written_feedback_mandatory: true,
+                  decision_mandatory: true,
+                  decision_options: ['Pass', 'Fail', 'Hold', 'Needs Further Review']
+                }
+              ]
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'structured_draft',
+                answer_text: 'Prepared 3-round Senior Frontend Developer workflow in Workflow Builder (Draft – Not Saved).',
+                key_points: ['Round 1: Technical Assessment', 'Round 2: Coding Round', 'Round 3: Final Managerial Discussion'],
+                structured_draft: sd,
+                structured_drafts: [sd],
+                navigation_links: [{ label: 'Open in Workflow Builder', screen: 'workflows', action: 'apply_workflow_draft', module: 'workflows' }],
+                input_mode: body.input_mode || 'text',
+                agent_used: 'InterviewCoordinatorAgent',
+                model_used: 'deterministic-orchestrator'
+              }
+            })
+          };
+        }
+
+        if (ql === 'regenerate round 2') {
+          const prevData = body.active_draft?.data || {};
+          const prevRounds = Array.isArray(prevData.rounds) ? [...prevData.rounds] : [];
+          if (prevRounds[1]) {
+            prevRounds[1] = {
+              ...prevRounds[1],
+              description: 'Regenerated Coding Round focused on React hooks & performance profiling.',
+              interviewer_instructions: 'Evaluate async rendering and component edge cases.'
+            };
+          }
+          const updSd = {
+            ...body.active_draft,
+            module: 'workflows',
+            target_screen: 'workflows',
+            saved: false,
+            data: { ...prevData, rounds: prevRounds }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'draft_update',
+                answer_text: 'Regenerated Round 2 while keeping your other rounds intact (Draft – Not Saved).',
+                structured_draft: updSd,
+                structured_drafts: [updSd],
+                navigation_links: [{ label: 'Open in Workflow Builder', screen: 'workflows', action: 'apply_workflow_draft', module: 'workflows' }]
+              }
+            })
+          };
+        }
+
+        if (ql.includes('regenerate the complete workflow')) {
+          const prevData = body.active_draft?.data || {};
+          const fullSd = {
+            ...body.active_draft,
+            module: 'workflows',
+            target_screen: 'workflows',
+            saved: false,
+            data: {
+              ...prevData,
+              description: 'Regenerated full 3-round frontend architecture & delivery pipeline.',
+              rounds: (prevData.rounds || []).map((r, i) =>
+                i === 0 ? { ...r, round_name: 'Frontend Architecture Review' } : r
+              )
+            }
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              reply: {
+                conversation_id: 8001,
+                response_type: 'draft_update',
+                answer_text: 'Regenerated complete workflow draft (Draft – Not Saved).',
+                structured_draft: fullSd,
+                structured_drafts: [fullSd],
+                navigation_links: [{ label: 'Open in Workflow Builder', screen: 'workflows', action: 'apply_workflow_draft', module: 'workflows' }]
+              }
+            })
+          };
+        }
+      }
+      return baseFetch(url, opts);
+    });
+
+    const countWfSaves = () =>
+      global.fetch.mock.calls.filter(
+        ([u, opts]) => String(u).endsWith('/api/workflows') && String(opts?.method || '').toUpperCase() === 'POST'
+      ).length;
+    const savesBefore = countWfSaves();
+
+    // Mock Web Speech API so workflow generation runs via voice recognition + manual review + submit
+    const origSpeech = window.SpeechRecognition;
+    let speechInst = null;
+    window.SpeechRecognition = jest.fn(() => {
+      speechInst = {
+        continuous: false,
+        interimResults: false,
+        lang: 'en-US',
+        onstart: null,
+        onresult: null,
+        onerror: null,
+        onend: null,
+        start: jest.fn(() => { if (speechInst.onstart) speechInst.onstart(); }),
+        stop: jest.fn(() => { if (speechInst.onend) speechInst.onend(); }),
+        abort: jest.fn()
+      };
+      return speechInst;
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/assistant']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      const chatTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Ask Hiring Assistant')
+      );
+      await act(async () => {
+        chatTab.click();
+      });
+      await flush();
+
+      // Speak into voice control (never auto-submits), verify editable textarea, then click Ask
+      const micBtn = container.querySelector('button[aria-label="Start voice input"]');
+      await act(async () => {
+        micBtn.click();
+      });
+      await act(async () => {
+        speechInst.onresult({
+          resultIndex: 0,
+          results: [
+            Object.assign(
+              [{ transcript: 'Create a 3-round interview workflow for Senior Frontend Developer. Include technical assessment, coding round and final managerial discussion.' }],
+              { isFinal: true }
+            )
+          ]
+        });
+      });
+      await flush();
+
+      const ta = container.querySelector('textarea[aria-label="Assistant message input"]');
+      expect(ta.value).toContain('Senior Frontend Developer');
+      expect(countWfSaves()).toBe(savesBefore);
+
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+
+      // Actual Workflow Builder opens and populates all 3 rounds & fields
+      expect(container.querySelector('#wf-name-input').value).toBe('Senior Frontend Developer Interview Workflow');
+      expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('Technical Assessment');
+      expect(container.querySelector('select[aria-label="Round 1 type"]').value).toBe('Technical Interview');
+      expect(container.querySelector('input[aria-label="Round 2 name"]').value).toBe('Coding Round');
+      expect(container.querySelector('select[aria-label="Round 2 type"]').value).toBe('Coding / Practical Assessment');
+      expect(container.querySelector('input[aria-label="Round 3 name"]').value).toBe('Final Managerial Discussion');
+      expect(container.querySelector('select[aria-label="Round 3 type"]').value).toBe('Final Management Round');
+      expect(container.querySelector('main').textContent).toContain('Draft – Not Saved');
+      expect(countWfSaves()).toBe(savesBefore);
+
+      // Manual edit on Round 1 + enable scoring on Round 2 -> Regenerate Round 2 -> preserves Round 1 manual edit!
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      await act(async () => {
+        const r1Desc = container.querySelector('textarea[aria-label="Round 1 description"]');
+        taSetter.call(r1Desc, 'Custom manually edited React rubric.');
+        r1Desc.dispatchEvent(new Event('input', { bubbles: true }));
+        r1Desc.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+
+      await act(async () => {
+        container.querySelector('button[aria-label="Regenerate round 2"]').click();
+      });
+      await flush();
+      expect(container.querySelector('textarea[aria-label="Round 1 description"]').value).toBe('Custom manually edited React rubric.');
+      expect(container.querySelector('textarea[aria-label="Round 2 description"]').value).toContain('React hooks');
+
+      // Enable numeric scoring & enter min passing score, add & delete round, move round
+      await act(async () => {
+        container.querySelector('input[aria-label="Round 2 scoring enabled"]').click();
+      });
+      await flush();
+      const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      await act(async () => {
+        const scIn = container.querySelector('input[aria-label="Round 2 passing score"]');
+        inSetter.call(scIn, '75');
+        scIn.dispatchEvent(new Event('input', { bubbles: true }));
+        scIn.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(container.querySelector('input[aria-label="Round 2 passing score"]').value).toBe('75');
+
+      const addRoundBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Add Round'));
+      await act(async () => {
+        addRoundBtn.click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Round 4 name"]')).toBeTruthy();
+
+      await act(async () => {
+        container.querySelector('button[aria-label="Move round 4 up"]').click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Round 3 name"]').value).toBe('Round 4');
+
+      await act(async () => {
+        container.querySelector('button[aria-label="Remove round 3"]').click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Round 4 name"]')).toBeFalsy();
+
+      // Regenerate complete workflow button
+      await act(async () => {
+        container.querySelector('button[aria-label="Regenerate complete workflow"]').click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('Frontend Architecture Review');
+      expect(countWfSaves()).toBe(savesBefore);
+
+      // Navigate away to Candidates and return to Interview Workflow -> draft recovers cleanly!
+      const candNav = Array.from(container.querySelectorAll('aside button')).find((b) => b.textContent.includes('Candidates'));
+      await act(async () => {
+        candNav.click();
+      });
+      await flush();
+      const wfNav = Array.from(container.querySelectorAll('aside button')).find((b) => b.textContent.includes('Interview Workflow'));
+      await act(async () => {
+        wfNav.click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Round 1 name"]').value).toBe('Frontend Architecture Review');
+      expect(container.querySelector('main').textContent).toContain('Draft – Not Saved');
+      expect(countWfSaves()).toBe(savesBefore);
+
+      // Manual Save as Draft creates 1 workflow record cleanly
+      const saveDraftBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Save as Draft');
+      await act(async () => {
+        saveDraftBtn.click();
+      });
+      await flush();
+      expect(countWfSaves()).toBe(savesBefore + 1);
+    } finally {
+      window.SpeechRecognition = origSpeech;
+    }
+  });
+
+  test('Phase 12D – Conduct Interview Workspace, Contextual Questions, Voice/Chat Sync & Feedback Transfer', async () => {
+    window.history.pushState({}, '', '/');
+    window.localStorage.clear();
+    mockAuthState.session = fakeSession;
+    activeBackendRole = ROLES.HR_ADMIN;
+    await global.fetch('http://localhost:8002/api/workflows', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'P12D Frontend Loop',
+        job_master_id: 1,
+        status: 'active',
+        rounds: [
+          {
+            round_name: 'Deep Architecture Round',
+            interview_type: 'Technical Interview',
+            duration_minutes: 60,
+            interviewer_instructions: 'Focus on React state optimization and API scaling.'
+          }
+        ]
+      })
+    });
+    await global.fetch('http://localhost:8002/api/shortlists', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id: 101, job_id: 1, status: 'Shortlisted' })
+    });
+    await global.fetch('http://localhost:8002/api/candidates/101/interview-process', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-1'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/schedule', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        interview_date: todayYmd,
+        start_time: '14:00',
+        duration_minutes: 60,
+        timezone: 'UTC',
+        interview_mode: 'Online',
+        meeting_location: 'https://meet.google.com/p12d-live'
+      })
+    });
+
+    activeBackendRole = ROLES.INTERVIEWER;
+    const countFbSubmits = () =>
+      global.fetch.mock.calls.filter(([u, opts]) => String(u).includes('/feedback/submit') && String(opts?.method || '').toUpperCase() === 'POST').length;
+    const fbSubmitsBefore = countFbSubmits();
+
+    const origSpeech = window.SpeechRecognition;
+    let speechInst = null;
+    window.SpeechRecognition = jest.fn(() => {
+      speechInst = {
+        continuous: false,
+        interimResults: false,
+        lang: 'en-US',
+        onstart: null,
+        onresult: null,
+        onerror: null,
+        onend: null,
+        start: jest.fn(() => { if (speechInst.onstart) speechInst.onstart(); }),
+        stop: jest.fn(() => { if (speechInst.onend) speechInst.onend(); }),
+        abort: jest.fn()
+      };
+      return speechInst;
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/my-interviews']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      // 1) Click explicit Conduct Interview button
+      const conductBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Conduct Interview'
+      );
+      expect(conductBtn).toBeTruthy();
+      await act(async () => {
+        conductBtn.click();
+      });
+      await flush();
+
+      // Verify authorized Previous Round Feedback & Conduct Workspace render
+      expect(container.textContent).toContain('Previous Round Feedback (Authorized Read-Only)');
+      expect(container.textContent).toContain('Clear communication');
+      expect(container.textContent).toContain('Conduct Interview & Preparation Workspace');
+
+      // 2) Click Generate Interview Questions
+      const genBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Generate Interview Questions')
+      );
+      await act(async () => {
+        genBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('input[aria-label="Edit question 1"]').value).toContain('How do you isolate re-render bottlenecks');
+      expect(container.querySelector('input[aria-label="Edit question 5"]')).toBeTruthy();
+
+      // 3) Add custom question, edit manually, move, mark asked, Simplify Q2, Strong Answer Guide Q1
+      const inSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      const customIn = container.querySelector('input[aria-label="Add a custom interview question"]');
+      await act(async () => {
+        inSetter.call(customIn, 'Custom: How would you design zero-downtime DB migrations?');
+        customIn.dispatchEvent(new Event('input', { bubbles: true }));
+        customIn.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const addCustomBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Add Custom Question')
+      );
+      await act(async () => {
+        addCustomBtn.click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Edit question 6"]').value).toContain('zero-downtime DB migrations');
+
+      // Move custom Q6 up to Q5, then record human answer on Q1 (which stays distinct from Strong Answer Guide)
+      await act(async () => {
+        container.querySelector('button[aria-label="Move question 6 up"]').click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Edit question 5"]').value).toContain('zero-downtime DB migrations');
+
+      const q1Ans = container.querySelector('textarea[aria-label="Candidate answer for question 1"]');
+      await act(async () => {
+        taSetter.call(q1Ans, 'Candidate profiled component trees with React DevTools and stabilized memoized selectors.');
+        q1Ans.dispatchEvent(new Event('input', { bubbles: true }));
+        q1Ans.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      const obsTa = container.querySelector('#conduct-observations');
+      await act(async () => {
+        taSetter.call(obsTa, 'Demonstrated disciplined frontend profiling habits.');
+        obsTa.dispatchEvent(new Event('input', { bubbles: true }));
+        obsTa.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const strTa = container.querySelector('#conduct-strengths');
+      await act(async () => {
+        taSetter.call(strTa, 'Strong React profiling & state optimization.');
+        strTa.dispatchEvent(new Event('input', { bubbles: true }));
+        strTa.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+
+      // Request AI Strong Answer Guide on Q1 and Simplify on Q2 -> Candidate answer stays untouched!
+      const simplifyBtns = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent.trim() === 'Simplify');
+      await act(async () => {
+        simplifyBtns[1].click();
+      });
+      await flush();
+      expect(container.querySelector('input[aria-label="Edit question 2"]').value).toContain('In simple terms');
+      expect(container.querySelector('textarea[aria-label="Candidate answer for question 1"]').value).toContain('React DevTools');
+
+      const guideBtns = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent.includes('Strong Answer Guide'));
+      await act(async () => {
+        guideBtns[0].click();
+      });
+      await flush();
+      expect(container.textContent).toContain('AI Strong Answer Guide (Rubric Only — Not Candidate Response)');
+      expect(container.querySelector('textarea[aria-label="Candidate answer for question 1"]').value).toContain('React DevTools');
+
+      // 4) Open Ask Assistant (Chat / Voice) drawer directly from workspace, use Voice input (editable), then submit
+      const openAsstBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Ask Assistant (Chat / Voice)')
+      );
+      await act(async () => {
+        openAsstBtn.click();
+      });
+      await flush();
+
+      const micBtn = container.querySelector('button[aria-label="Start voice input"]');
+      await act(async () => {
+        micBtn.click();
+      });
+      await act(async () => {
+        speechInst.onresult({
+          resultIndex: 0,
+          results: [
+            Object.assign(
+              [{ transcript: 'Candidate answer: Explained memoization clearly' }],
+              { isFinal: true }
+            )
+          ]
+        });
+      });
+      await flush();
+      const chatIn = container.querySelector('textarea[aria-label="Assistant message input"]');
+      expect(chatIn.value).toContain('Explained memoization cleanly'.replace('cleanly', 'clearly'));
+      await act(async () => {
+        taSetter.call(chatIn, `${chatIn.value} with production metrics.`);
+        chatIn.dispatchEvent(new Event('input', { bubbles: true }));
+        chatIn.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const askBtn = Array.from(container.querySelectorAll('button[type="submit"]')).find((b) =>
+        b.textContent.includes('Ask')
+      );
+      await act(async () => {
+        askBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('#conduct-candidate-answers').value).toContain('with production metrics');
+
+      // Close assistant drawer
+      await act(async () => {
+        container.querySelector('button[aria-label="Close Assistant Drawer"]').click();
+      });
+      await flush();
+
+      // 5) Save private Conduct & Prep notes manually
+      const savePrepBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Save') && b.textContent.includes('Notes')
+      );
+      await act(async () => {
+        savePrepBtn.click();
+      });
+      await flush();
+      expect(countFbSubmits()).toBe(fbSubmitsBefore);
+
+      // 6) Transfer recorded notes & responses into Interview Feedback Modal (NO auto-submit!)
+      const transferBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Transfer to Interview Feedback')
+      );
+      await act(async () => {
+        transferBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('#fb-questions_asked').value).toContain('How do you isolate re-render bottlenecks');
+      expect(container.querySelector('#fb-candidate_responses').value).toContain('React DevTools');
+      expect(container.querySelector('#fb-candidate_responses').value).toContain('with production metrics');
+      expect(container.querySelector('#fb-key_strengths').value).toContain('Strong React profiling');
+      expect(container.querySelector('#fb-technical_observations').value).toContain('disciplined frontend profiling');
+      // Never auto-submitted!
+      expect(countFbSubmits()).toBe(fbSubmitsBefore);
+    } finally {
+      window.SpeechRecognition = origSpeech;
+    }
+  });
+
+  test('Phase 12E – Voice/Chat Conversational Feedback Extraction, Form Sync, Manual Edits & Submission', async () => {
+    window.history.pushState({}, '', '/');
+    window.localStorage.clear();
+    mockAuthState.session = fakeSession;
+    activeBackendRole = ROLES.HR_ADMIN;
+
+    await global.fetch('http://localhost:8002/api/workflows', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'P12E Frontend Loop',
+        job_master_id: 1,
+        status: 'active',
+        rounds: [
+          {
+            round_name: 'Senior React Screen',
+            interview_type: 'Technical Interview',
+            duration_minutes: 60,
+            decision_mandatory: true,
+            written_feedback_mandatory: true
+          }
+        ]
+      })
+    });
+    await global.fetch('http://localhost:8002/api/shortlists', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id: 101, job_id: 1, status: 'Shortlisted' })
+    });
+    await global.fetch('http://localhost:8002/api/candidates/101/interview-process', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-1'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/schedule', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        interview_date: todayYmd,
+        start_time: '15:00',
+        duration_minutes: 60,
+        timezone: 'UTC',
+        interview_mode: 'Online',
+        meeting_location: 'https://meet.google.com/p12e-live'
+      })
+    });
+
+    activeBackendRole = ROLES.INTERVIEWER;
+    const countDraftSaves = () =>
+      global.fetch.mock.calls.filter(([u, opts]) => String(u).includes('/feedback/draft') && String(opts?.method || '').toUpperCase() === 'PUT').length;
+    const countFbSubmits = () =>
+      global.fetch.mock.calls.filter(([u, opts]) => String(u).includes('/feedback/submit') && String(opts?.method || '').toUpperCase() === 'POST').length;
+    const draftSavesBefore = countDraftSaves();
+    const fbSubmitsBefore = countFbSubmits();
+
+    const origSpeech = window.SpeechRecognition;
+    let speechInst = null;
+    window.SpeechRecognition = jest.fn(() => {
+      speechInst = {
+        continuous: false,
+        interimResults: false,
+        lang: 'en-US',
+        onstart: null,
+        onresult: null,
+        onerror: null,
+        onend: null,
+        start: jest.fn(() => { if (speechInst.onstart) speechInst.onstart(); }),
+        stop: jest.fn(() => { if (speechInst.onend) speechInst.onend(); }),
+        abort: jest.fn()
+      };
+      return speechInst;
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/my-interviews']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      // 1) Open Interview Feedback Modal manually -> Blank Manual Entry form & missing mandatory checklist visible initially
+      const fbBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Submit Feedback'
+      );
+      expect(fbBtn).toBeTruthy();
+      await act(async () => {
+        fbBtn.click();
+      });
+      await flush();
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Manual Entry');
+      expect(container.querySelector('#fb-key_strengths').value).toBe('');
+      expect(container.querySelector('#fb-areas_of_improvement').value).toBe('');
+      expect(container.querySelector('#fb-technical_observations').value).toBe('');
+      expect(container.querySelector('[data-testid="feedback-missing-mandatory"]')).toBeTruthy();
+
+      // 2) Launch Prepare Feedback with Assistant directly from inside the modal
+      const openVoiceFbBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Prepare Feedback with Assistant')
+      );
+      expect(openVoiceFbBtn).toBeTruthy();
+      await act(async () => {
+        openVoiceFbBtn.click();
+      });
+      await flush();
+
+      // 3) Speak first conversational feedback turn via Voice, verify editable transcription, then submit Ask
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      await act(async () => {
+        container.querySelector('button[aria-label="Start voice input"]').click();
+      });
+      await act(async () => {
+        speechInst.onresult({
+          resultIndex: 0,
+          results: [
+            Object.assign(
+              [{ transcript: 'The candidate has strong React knowledge, good component design skills, but needs improvement in performance optimization. Communication was good. Overall, I recommend Pass.' }],
+              { isFinal: true }
+            )
+          ]
+        });
+      });
+      await flush();
+
+      const chatInput = container.querySelector('textarea[aria-label="Assistant message input"]');
+      expect(chatInput.value).toContain('strong React knowledge');
+      // Never auto-submitted!
+      expect(countDraftSaves()).toBe(draftSavesBefore);
+      expect(countFbSubmits()).toBe(fbSubmitsBefore);
+
+      await act(async () => {
+        Array.from(container.querySelectorAll('button[type="submit"]')).find((b) => b.textContent.includes('Ask')).click();
+      });
+      await flush();
+
+      // 4) Actual Feedback Form populates cleanly with observations, decision, provenance, and skippable follow-ups
+      expect(container.querySelector('#fb-key_strengths').value).toContain('Strong React knowledge');
+      expect(container.querySelector('#fb-areas_of_improvement').value).toContain('Performance optimization');
+      expect(container.querySelector('#fb-communication_observations').value).toContain('Communication was good');
+      expect(container.textContent).toContain('Conversational Feedback Summary & Follow-Ups');
+      expect(container.textContent).toContain('You noted strong React skills. Can you provide one specific example observed?');
+
+      // Dismiss one optional follow-up prompt (not forced!)
+      const skipBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Skip');
+      await act(async () => {
+        skipBtn.click();
+      });
+      await flush();
+
+      // Close drawer briefly to make manual form edits on Technical Rating = 5 & Concerns
+      await act(async () => {
+        container.querySelector('button[aria-label="Close Assistant Drawer"]').click();
+      });
+      await flush();
+
+      const techGroup = container.querySelector('[role="group"][aria-label="Technical / Role-Specific"]');
+      const techBtn5 = Array.from(techGroup.querySelectorAll('button')).find((b) => b.textContent.trim().startsWith('5'));
+      await act(async () => {
+        techBtn5.click();
+      });
+      const concernsTa = container.querySelector('#fb-concerns_risks');
+      await act(async () => {
+        taSetter.call(concernsTa, 'Check notice period flexibility.');
+        concernsTa.dispatchEvent(new Event('input', { bubbles: true }));
+        concernsTa.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+
+      // 5) Re-open Prepare Feedback with Assistant and refine ONLY communication rating & clarity observation
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Prepare Feedback with Assistant')).click();
+      });
+      await flush();
+      const chatIn2 = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(chatIn2, 'Change the communication rating to 4 and add that the candidate explained technical concepts clearly.');
+        chatIn2.dispatchEvent(new Event('input', { bubbles: true }));
+        chatIn2.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button[type="submit"]')).find((b) => b.textContent.includes('Ask')).click();
+      });
+      await flush();
+      await act(async () => {
+        container.querySelector('button[aria-label="Close Assistant Drawer"]').click();
+      });
+      await flush();
+
+      // Verify Communication Rating updated to 4, observation appended, AND manual Technical=5 + Concerns stayed intact!
+      const commGroup = container.querySelector('[role="group"][aria-label="Communication"]');
+      const commBtn4 = Array.from(commGroup.querySelectorAll('button')).find((b) => b.textContent.trim().startsWith('4'));
+      expect(commBtn4.className).toContain('ring-2');
+      const techGroupAfter = container.querySelector('[role="group"][aria-label="Technical / Role-Specific"]');
+      const techBtn5After = Array.from(techGroupAfter.querySelectorAll('button')).find((b) => b.textContent.trim().startsWith('5'));
+      expect(techBtn5After.className).toContain('ring-2');
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('Check notice period flexibility.');
+      expect(container.querySelector('#fb-communication_observations').value).toContain('Explained technical concepts clearly');
+      expect(countDraftSaves()).toBe(draftSavesBefore);
+      expect(countFbSubmits()).toBe(fbSubmitsBefore);
+
+      // 6) Manual Save as Draft -> Preview Feedback -> Final Submit -> Locked
+      const saveDraftBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Save as Draft'));
+      await act(async () => {
+        saveDraftBtn.click();
+      });
+      await flush();
+      expect(countDraftSaves()).toBe(draftSavesBefore + 1);
+      expect(countFbSubmits()).toBe(fbSubmitsBefore);
+
+      const previewBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Preview Feedback'));
+      await act(async () => {
+        previewBtn.click();
+      });
+      await flush();
+      expect(container.textContent).toContain('Review Before Final Submission');
+
+      const submitFinalBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Submit Final Feedback'));
+      await act(async () => {
+        submitFinalBtn.click();
+      });
+      await flush();
+      expect(countFbSubmits()).toBe(fbSubmitsBefore + 1);
+      expect(container.textContent).toContain('Final Feedback Submitted & Locked');
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Submitted (Read-Only)');
+    } finally {
+      window.SpeechRecognition = origSpeech;
+    }
+  });
+
+  test('Critical UX Correction – Interview Feedback: Blank Manual Default, Explicit Assistant Mode, Discard Suggestions & Saved Draft Protection', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+    await global.fetch('http://localhost:8002/api/workflows', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'UX Correction Frontend Loop',
+        job_master_id: 1,
+        status: 'active',
+        rounds: [
+          {
+            round_name: 'Technical Round',
+            interview_type: 'Technical Interview',
+            duration_minutes: 45,
+            decision_mandatory: true,
+            written_feedback_mandatory: true
+          }
+        ]
+      })
+    });
+    await global.fetch('http://localhost:8002/api/shortlists', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id: 101, job_id: 1, status: 'Shortlisted' })
+    });
+    await global.fetch('http://localhost:8002/api/candidates/101/interview-process', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-1'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/schedule', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        interview_date: new Date().toISOString().slice(0, 10),
+        start_time: '10:00',
+        duration_minutes: 45,
+        timezone: 'UTC',
+        interview_mode: 'Online',
+        meeting_location: 'https://meet.google.com/ux-check'
+      })
+    });
+    activeBackendRole = ROLES.INTERVIEWER;
+
+    // Seed stale assistant feedback draft for a DIFFERENT round (9999) in localStorage before opening round 1200
+    window.localStorage.setItem(
+      'proofhire_assistant_drafts_user-uuid-1',
+      JSON.stringify({
+        ownerUserId: 'user-uuid-1',
+        expiresAt: Date.now() + 3600000,
+        drafts: {
+          interview_feedback: {
+            draftId: 'draft-stale-9999',
+            module: 'interview_feedback',
+            source: 'assistant',
+            lastModifiedBy: 'assistant',
+            appliedToForm: true,
+            updatedAt: new Date(Date.now() - 60000).toISOString(),
+            data: {
+              round_id: 9999,
+              key_strengths: 'STALE OTHER ROUND STRENGTH',
+              decision: 'Fail',
+              overall_rating: 1
+            }
+          }
+        }
+      })
+    );
+
+    const origSpeech = window.SpeechRecognition;
+    window.SpeechRecognition = jest.fn(() => ({
+      continuous: false,
+      interimResults: false,
+      lang: 'en-US',
+      start: jest.fn(),
+      stop: jest.fn(),
+      abort: jest.fn()
+    }));
+
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter initialEntries={['/my-interviews']}>
+            <App />
+          </MemoryRouter>
+        );
+      });
+      await flush();
+
+      // 1) Open new feedback form for Round 1200 -> MUST be completely blank & Manual Entry (stale round 9999 draft ignored!)
+      const fbBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Submit Feedback'
+      );
+      expect(fbBtn).toBeTruthy();
+      await act(async () => {
+        fbBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Manual Entry');
+      expect(container.querySelector('#fb-key_strengths').value).toBe('');
+      expect(container.querySelector('#fb-areas_of_improvement').value).toBe('');
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('');
+      expect(container.textContent).not.toContain('STALE OTHER ROUND STRENGTH');
+      expect(container.textContent).not.toContain('Assistant suggestions applied');
+
+      // 2) Manual entry works cleanly first without assistant
+      const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      const manualConcern = container.querySelector('#fb-concerns_risks');
+      await act(async () => {
+        taSetter.call(manualConcern, 'Manual availability concern.');
+        manualConcern.dispatchEvent(new Event('input', { bubbles: true }));
+        manualConcern.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('Manual availability concern.');
+
+      // 3) Explicitly request Assistant help -> preserves manual entry, populates assistant suggestions, all editable
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Prepare Feedback with Assistant')).click();
+      });
+      await flush();
+
+      const chatInput = container.querySelector('textarea[aria-label="Assistant message input"]');
+      await act(async () => {
+        taSetter.call(chatInput, 'The candidate has strong React knowledge, good component design skills, but needs improvement in performance optimization. Communication was good. Overall, I recommend Pass.');
+        chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+        chatInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button[type="submit"]')).find((b) => b.textContent.includes('Ask')).click();
+      });
+      await flush();
+      await act(async () => {
+        container.querySelector('button[aria-label="Close Assistant Drawer"]').click();
+      });
+      await flush();
+
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Assistant-Assisted Entry');
+      expect(container.querySelector('#fb-key_strengths').value).toContain('Strong React knowledge');
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('Manual availability concern.');
+      expect(container.querySelector('#fb-key_strengths').disabled).toBe(false);
+
+      // 4) Reject / Discard assistant suggestions -> reverts to pre-assistant manual entry cleanly
+      const discardBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Discard Draft');
+      expect(discardBtn).toBeTruthy();
+      await act(async () => {
+        discardBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Manual Entry');
+      expect(container.querySelector('#fb-key_strengths').value).toBe('');
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('Manual availability concern.');
+
+      // 5) Manual Save as Draft -> Close -> Reopen -> Saved Draft loads cleanly without auto-prefill
+      await act(async () => {
+        taSetter.call(container.querySelector('#fb-key_strengths'), 'Manual strengths verified directly.');
+        container.querySelector('#fb-key_strengths').dispatchEvent(new Event('input', { bubbles: true }));
+        container.querySelector('#fb-key_strengths').dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Save as Draft')).click();
+      });
+      await flush();
+      await act(async () => {
+        container.querySelector('button[aria-label="Close feedback modal"]').click();
+      });
+      await flush();
+
+      // Re-open draft via "Edit Draft" button
+      const editDraftBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.trim() === 'Edit Draft'
+      );
+      expect(editDraftBtn).toBeTruthy();
+      await act(async () => {
+        editDraftBtn.click();
+      });
+      await flush();
+
+      expect(container.querySelector('[data-testid="feedback-entry-mode-badge"]').textContent).toContain('Saved Draft');
+      expect(container.querySelector('#fb-key_strengths').value).toBe('Manual strengths verified directly.');
+      expect(container.querySelector('#fb-concerns_risks').value).toBe('Manual availability concern.');
+    } finally {
+      window.SpeechRecognition = origSpeech;
+    }
+  });
+
+  test('Phase 12F – Consolidated Feedback Short View / Long View, Role Defaults, Cross-Round Comparison & Final Decision Controls', async () => {
+    activeBackendRole = ROLES.ADMIN;
+    mockAuthState.session = fakeSession;
+
+    // Seed two-round workflow and multi-round feedback with conflicting decisions + approval comment
+    await global.fetch('http://localhost:8002/api/workflows', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Phase 12F Panel Workflow',
+        job_master_id: 1,
+        status: 'active',
+        rounds: [
+          {
+            round_name: 'HR Screening',
+            interview_type: 'HR Screening',
+            duration_minutes: 30,
+            approval_required: true
+          },
+          {
+            round_name: 'Technical Deep Dive',
+            interview_type: 'Technical Interview',
+            duration_minutes: 60,
+            approval_required: true
+          }
+        ]
+      })
+    });
+    await global.fetch('http://localhost:8002/api/shortlists', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id: 101, job_id: 1, status: 'Shortlisted' })
+    });
+    await global.fetch('http://localhost:8002/api/candidates/101/interview-process', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-1'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1201/assign', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interviewer_user_ids: ['user-uuid-2'] })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/lifecycle', {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'Completed' })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1201/lifecycle', {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'Completed' })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1200/feedback/submit', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overall_rating: 3,
+        technical_rating: 4,
+        communication_rating: 4,
+        problem_solving_rating: 4,
+        experience_rating: 4,
+        professionalism_rating: 5,
+        key_strengths: 'Strong API fundamentals and clear collaboration.',
+        areas_of_improvement: 'Needs deeper caching strategy depth.',
+        technical_observations: 'Solved concurrency scenario cleanly.',
+        communication_observations: 'Structured verbal explanations.',
+        concerns_risks: 'Notice period timeline needs alignment.',
+        questions_asked: 'Q1: Explain idempotent webhook design.',
+        candidate_responses: 'A1: Described deduplication keys and transactional outbox.',
+        recommended_next_steps: 'Proceed to deep dive with caching focus.',
+        decision: 'Hold'
+      })
+    });
+    await global.fetch('http://localhost:8002/api/approvals/2100/approve', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment: 'Approved R1 HR Screening feedback for progression.' })
+    });
+    await global.fetch('http://localhost:8002/api/interviews/rounds/1201/feedback/submit', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overall_rating: 5,
+        technical_rating: 5,
+        communication_rating: 4,
+        problem_solving_rating: 5,
+        experience_rating: 5,
+        professionalism_rating: 5,
+        key_strengths: 'Strong API fundamentals and clear collaboration.',
+        areas_of_improvement: 'Minor edge case on cache invalidation TTL.',
+        technical_observations: 'Mastered distributed locking and Postgres indexing.',
+        communication_observations: 'Crisp trade-off walkthrough.',
+        questions_asked: 'Q2: Design high-throughput Redis rate limiter.',
+        candidate_responses: 'A2: Built sliding-window Lua script design.',
+        recommended_next_steps: 'Strong Hire recommendation.',
+        decision: 'Pass'
+      })
+    });
+    await global.fetch('http://localhost:8002/api/approvals/2101/approve', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment: 'Approved R2 Technical feedback.' })
+    });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/feedback-review']}>
+          <App />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+
+    // 1. Interview Feedback Review ("feedback-review"): immediately shows inline Consolidated Long View by default for HR/Admin
+    expect(container.querySelector('[data-testid="consolidated-feedback-panel"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="consolidated-long-view"]')).toBeTruthy();
+
+    // Row button ("Long / Short View") also opens the full Consolidated Feedback modal cleanly
+    const longShortBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Long / Short View')
+    );
+    expect(longShortBtn).toBeTruthy();
+    await act(async () => {
+      longShortBtn.click();
+    });
+    await flush();
+
+    const consDialog = container.querySelector('[role="dialog"]');
+    expect(consDialog).toBeTruthy();
+    const longView = consDialog.querySelector('[data-testid="consolidated-long-view"]');
+    expect(longView).toBeTruthy();
+    // Original submitted feedback in Long View must be strictly read-only (no form controls inside)
+    expect(longView.querySelectorAll('input, textarea, select').length).toBe(0);
+    expect(longView.textContent).toContain('Round 1: HR Screening');
+    expect(longView.textContent).toContain('Round 2: Technical Deep Dive');
+    expect(longView.textContent).toContain('Q1: Explain idempotent webhook design.');
+    expect(longView.textContent).toContain('A2: Built sliding-window Lua script design.');
+    expect(longView.textContent).toContain('Approved R1 HR Screening feedback for progression.');
+
+    // Cross-Round Comparison & Trajectory
+    const compPanel = consDialog.querySelector('[data-testid="consolidated-feedback-comparison"]');
+    expect(compPanel).toBeTruthy();
+    expect(compPanel.textContent).toContain('Improved across rounds');
+    expect(compPanel.textContent).toContain('Strong API fundamentals and clear collaboration.');
+    expect(compPanel.textContent).toContain('Hold');
+    expect(compPanel.textContent).toContain('Pass');
+
+    // Expand / Collapse Accordion toggle in Long View
+    const collapseBtn = Array.from(longView.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Collapse All');
+    await act(async () => {
+      collapseBtn.click();
+    });
+    await flush();
+    expect(longView.textContent).not.toContain('Q1: Explain idempotent webhook design.');
+
+    const expandBtn = Array.from(longView.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Expand All');
+    await act(async () => {
+      expandBtn.click();
+    });
+    await flush();
+    expect(longView.textContent).toContain('Q1: Explain idempotent webhook design.');
+
+    // Toggle Long View -> Short View instantly
+    await act(async () => {
+      consDialog.querySelector('[data-testid="feedback-view-short"]').click();
+    });
+    await flush();
+    const shortView = consDialog.querySelector('[data-testid="consolidated-short-view"]');
+    expect(shortView).toBeTruthy();
+    expect(shortView.textContent).toContain('Assistant-Generated Summary (Advisory Only');
+    expect(shortView.textContent).toContain('Technical Assessment');
+    expect(shortView.textContent).toContain('Communication Assessment');
+    expect(shortView.textContent).toContain('Solved concurrency scenario cleanly.');
+    expect(shortView.textContent).toContain('Strong Hire recommendation.');
+
+    // Close modal before switching screens
+    const closeConsModalBtn = container.querySelector('button[aria-label="Close consolidated feedback modal"]');
+    if (closeConsModalBtn) {
+      await act(async () => {
+        closeConsModalBtn.click();
+      });
+      await flush();
+    }
+
+    // 2. Approval Center immediately shows inline Short View default and allows instant switch to Long View
+    const approvalsNav = Array.from(container.querySelectorAll('nav button')).find((b) =>
+      b.textContent.includes('Approval Center')
+    );
+    expect(approvalsNav).toBeTruthy();
+    await act(async () => {
+      approvalsNav.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="consolidated-short-view"]')).toBeTruthy();
+
+    const inspectApprovalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Review & Approve') || b.textContent.trim() === 'View'
+    );
+    expect(inspectApprovalBtn).toBeTruthy();
+    await act(async () => {
+      inspectApprovalBtn.click();
+    });
+    await flush();
+    const approvalScope = container.querySelector('[role="dialog"]') || container;
+    expect(approvalScope.querySelector('[data-testid="consolidated-short-view"]')).toBeTruthy();
+    await act(async () => {
+      approvalScope.querySelector('[data-testid="feedback-view-long"]').click();
+    });
+    await flush();
+    expect(approvalScope.querySelector('[data-testid="consolidated-long-view"]')).toBeTruthy();
+
+    // 3. Final Hiring Review integrates Consolidated Panel + Management Comments + Additional Notes + Manual Decision Confirmation
+    const finalReviewNav = Array.from(container.querySelectorAll('nav button')).find((b) =>
+      b.textContent.includes('Final Hiring Review')
+    );
+    expect(finalReviewNav).toBeTruthy();
+    await act(async () => {
+      finalReviewNav.click();
+    });
+    await flush();
+
+    const reviewCandBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Open Review')
+    );
+    expect(reviewCandBtn).toBeTruthy();
+    await act(async () => {
+      reviewCandBtn.click();
+    });
+    await flush();
+
+    // Verify role-based view defaults: Management/Approvers/Approval Center -> Short View; HR detailed review -> Long View
+    expect(getDefaultFeedbackViewMode({ role: ROLES.SUPER_ADMIN }, 'final-review')).toBe('short');
+    expect(getDefaultFeedbackViewMode({ role: ROLES.APPROVER }, 'final-review')).toBe('short');
+    expect(getDefaultFeedbackViewMode({ role: ROLES.APPROVER }, 'feedback-review')).toBe('short');
+    expect(getDefaultFeedbackViewMode({ role: ROLES.ADMIN, permissions: ['review_feedback'] }, 'approvals')).toBe('short');
+    expect(getDefaultFeedbackViewMode({ role: ROLES.ADMIN, permissions: ['review_feedback'] }, 'feedback-review')).toBe('long');
+    expect(getDefaultFeedbackViewMode({ role: ROLES.ADMIN, permissions: ['review_feedback'] }, 'final-review')).toBe('long');
+
+    // HR Admin defaults to Long View on Final Hiring Review overview tab and can toggle instantly to Short View
+    expect(container.querySelector('[data-testid="consolidated-feedback-panel"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="consolidated-long-view"]')).toBeTruthy();
+    await act(async () => {
+      container.querySelector('[data-testid="feedback-view-short"]').click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="consolidated-short-view"]')).toBeTruthy();
+
+    // Switch to Final Review & Decision tab
+    const finalDecTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Final Review & Decision')
+    );
+    expect(finalDecTab).toBeTruthy();
+    await act(async () => {
+      finalDecTab.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="consolidated-feedback-panel"]')).toBeTruthy();
+
+    const selectHireBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.trim() === 'Select / Hire'
+    );
+    expect(selectHireBtn).toBeTruthy();
+    await act(async () => {
+      selectHireBtn.click();
+    });
+    await flush();
+
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain('Manual Confirmation Required:');
+    const textareas = dialog.querySelectorAll('textarea');
+    expect(textareas.length).toBeGreaterThanOrEqual(3);
+
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const setTextareaValue = (el, val) => {
+      taSetter.call(el, val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    await act(async () => {
+      setTextareaValue(textareas[0], 'Unanimous technical alignment after clarifying R1 hold concern.');
+      setTextareaValue(textareas[1], 'Approved L5 compensation band with Engineering VP sign-off.');
+      setTextareaValue(textareas[2], 'Schedule onboarding buddy match after offer acceptance.');
+    });
+    await flush();
+
+    const confirmDecisionBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Confirm Select / Hire')
+    );
+    expect(confirmDecisionBtn).toBeTruthy();
+    await act(async () => {
+      confirmDecisionBtn.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Selected');
+    const persistedTextareas = Array.from(container.querySelectorAll('textarea')).map((t) => t.value);
+    expect(persistedTextareas).toContain('Approved L5 compensation band with Engineering VP sign-off.');
+    expect(persistedTextareas).toContain('Schedule onboarding buddy match after offer acceptance.');
   });
 });

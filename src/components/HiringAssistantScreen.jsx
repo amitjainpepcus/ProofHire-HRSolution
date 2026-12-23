@@ -3,7 +3,6 @@ import {
   Bot,
   RefreshCw,
   Loader2,
-  Send,
   CheckCircle2,
   ArrowRight,
   BarChart3,
@@ -15,14 +14,13 @@ import {
   X
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import AssistantChatPanel from './AssistantChatPanel';
 import {
   getAssistantDashboard,
   runAssistantMonitoring,
   updateAssistantConfig,
   getAssistantInsights,
   getAssistantCandidateSummary,
-  askHiringAssistant,
-  getAssistantConversations,
   prepareAssistantAction,
   getAssistantActions,
   confirmAssistantAction,
@@ -380,6 +378,11 @@ function ActionConfirmModal({
 export default function HiringAssistantScreen({
   currentUser,
   candidates = [],
+  pageContext = {},
+  activeDraft = null,
+  activeDrafts = null,
+  onDraftReceived,
+  onHistoryDraftsHydrated,
   onNavigateScreen,
   onActivityChanged
 }) {
@@ -387,14 +390,6 @@ export default function HiringAssistantScreen({
   const [loading, setLoading] = useState(true);
   const [dashboard, setDashboard] = useState(null);
   const [scanning, setScanning] = useState(false);
-
-  // Chat state
-  const [question, setQuestion] = useState('');
-  const [asking, setAsking] = useState(false);
-  const [conversationId, setConversationId] = useState(null);
-  const [messages, setMessages] = useState([]);
-  const [conversations, setConversations] = useState([]);
-  const [chatCandidateId, setChatCandidateId] = useState('');
 
   // Actions & Activity & Insights
   const [actionsList, setActionsList] = useState([]);
@@ -436,14 +431,6 @@ export default function HiringAssistantScreen({
 
   const loadExtras = useCallback(async () => {
     try {
-      const convs = await getAssistantConversations();
-      if (isMountedRef.current) {
-        setConversations(convs);
-        if (convs.length && !conversationId) {
-          setConversationId(convs[0].id);
-          setMessages(convs[0].messages || []);
-        }
-      }
       if (canPrepareActions) {
         const [acts, hist, ivs] = await Promise.all([
           getAssistantActions(),
@@ -467,7 +454,7 @@ export default function HiringAssistantScreen({
     } catch (e) {
       // ignore partial permission loads
     }
-  }, [canPrepareActions, canViewInsights, canViewActivity, conversationId]);
+  }, [canPrepareActions, canViewInsights, canViewActivity]);
 
   useEffect(() => {
     loadDashboard(false);
@@ -495,45 +482,6 @@ export default function HiringAssistantScreen({
     await updateAssistantConfig(payload);
     await loadDashboard(false);
     toast.success('Monitoring settings saved.');
-  };
-
-  const handleAsk = async (e, customQ = null) => {
-    if (e) e.preventDefault();
-    const qText = (customQ !== null ? customQ : question).trim();
-    if (!qText) return;
-    setAsking(true);
-    setMessages((prev) => [
-      ...prev,
-      { id: `u-${Date.now()}`, sender: 'user', question: qText, created_at: new Date().toISOString() }
-    ]);
-    if (customQ === null) setQuestion('');
-    try {
-      const reply = await askHiringAssistant({
-        question: qText,
-        conversation_id: conversationId,
-        candidate_id: chatCandidateId ? Number(chatCandidateId) : null
-      });
-      setConversationId(reply.conversation_id);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          sender: 'assistant',
-          answer_text: reply.answer_text,
-          agent_used: reply.agent_used,
-          model_used: reply.model_used,
-          structured: reply,
-          created_at: new Date().toISOString()
-        }
-      ]);
-      if (canViewActivity) {
-        getAgentActivity().then((act) => isMountedRef.current && setActivityData(act)).catch(() => {});
-      }
-    } catch (err) {
-      toast.error(err?.message || 'Assistant could not answer that question.');
-    } finally {
-      setAsking(false);
-    }
   };
 
   const handlePrepareAction = async (rec) => {
@@ -798,143 +746,24 @@ export default function HiringAssistantScreen({
         )
       )}
 
-      {/* TAB 2: Ask Hiring Assistant */}
+      {/* TAB 2: Ask Hiring Assistant (Single Reusable Chat + Voice Panel) */}
       {activeTab === 'chat' && (
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-5">
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 text-xs h-fit">
-            <h3 className="text-sm font-bold text-slate-900">Quick Questions</h3>
-            <div className="space-y-1.5">
-              {[
-                'How many candidates are currently in the recruitment pipeline?',
-                'Which approvals are pending?',
-                'What actions require my attention today?',
-                'Which interviews are scheduled this week?',
-                'Show candidates waiting for interviews.'
-              ].map((promptTxt) => (
-                <button
-                  key={promptTxt}
-                  type="button"
-                  onClick={() => handleAsk(null, promptTxt)}
-                  className="w-full text-left p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 hover:bg-blue-50 hover:border-blue-200 transition-colors"
-                >
-                  {promptTxt}
-                </button>
-              ))}
-            </div>
-            {conversations.length > 0 && (
-              <div className="pt-2 border-t border-slate-100 space-y-1.5">
-                <p className="font-bold text-slate-700">Recent Sessions</p>
-                {conversations.slice(0, 5).map((cv) => (
-                  <button
-                    key={cv.id}
-                    type="button"
-                    onClick={() => {
-                      setConversationId(cv.id);
-                      setMessages(cv.messages || []);
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-lg truncate ${
-                      conversationId === cv.id ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    {cv.title}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 flex flex-col min-h-[480px] shadow-xs">
-            <div className="px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
-                <Bot className="w-4 h-4 text-blue-600" />
-                <span className="font-bold text-slate-900">Ask Hiring Assistant</span>
-              </div>
-              <select
-                value={chatCandidateId}
-                onChange={(e) => setChatCandidateId(e.target.value)}
-                aria-label="Context Candidate"
-                className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs"
-              >
-                <option value="">All accessible candidates</option>
-                {candidates.map((c) => (
-                  <option key={c.dbId || c.id} value={c.dbId || c.id}>{c.name}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[420px] text-xs">
-              {messages.length === 0 ? (
-                <div className="py-12 text-center text-slate-400 space-y-1">
-                  <Bot className="w-8 h-8 mx-auto text-slate-300" />
-                  <p className="font-semibold text-slate-600">Ask a question about candidates, approvals, interviews, or workflow bottlenecks.</p>
-                  <p>Answers use real database records only and obey your role permissions.</p>
-                </div>
-              ) : (
-                messages.map((m) => (
-                  <div key={m.id} className={`flex ${m.sender === 'user' ? 'justify-end' : 'justify-start'}`}>
-                    <div
-                      className={`max-w-[85%] rounded-2xl p-3.5 space-y-2 ${
-                        m.sender === 'user'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-50 border border-slate-200 text-slate-800'
-                      }`}
-                    >
-                      {m.sender === 'user' ? (
-                        <p>{m.question}</p>
-                      ) : (
-                        <>
-                          <p className="font-medium leading-relaxed">{m.answer_text}</p>
-                          {(m.structured?.key_points || []).length > 0 && (
-                            <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-600">
-                              {m.structured.key_points.map((kp, i) => (
-                                <li key={i}>{kp}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {(m.structured?.navigation_links || []).length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {m.structured.navigation_links.map((nl, i) => (
-                                <button
-                                  key={i}
-                                  type="button"
-                                  onClick={() => onNavigateScreen && onNavigateScreen(nl.screen, nl.candidate_id)}
-                                  className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-blue-700 font-semibold hover:bg-blue-50 text-[11px]"
-                                >
-                                  {nl.label}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <p className="text-[10px] text-slate-400">
-                            {m.agent_used || 'Orchestrator'} · {m.model_used || 'verified-db'}
-                          </p>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <form onSubmit={(e) => handleAsk(e, null)} className="p-4 border-t border-slate-100 flex gap-2">
-              <input
-                type="text"
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Ask about pending approvals, candidate strengths, feedback conflicts, or next actions..."
-                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs"
-              />
-              <button
-                type="submit"
-                disabled={asking || !question.trim()}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 disabled:opacity-50"
-              >
-                {asking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                Ask
-              </button>
-            </form>
-          </div>
-        </div>
+        <AssistantChatPanel
+          currentUser={currentUser}
+          candidates={candidates}
+          pageContext={{ screen: 'assistant', ...pageContext }}
+          activeDraft={activeDraft}
+          activeDrafts={activeDrafts}
+          onDraftReceived={onDraftReceived}
+          onHistoryDraftsHydrated={onHistoryDraftsHydrated}
+          compact={false}
+          onNavigateScreen={onNavigateScreen}
+          onActivityLogged={() => {
+            if (canViewActivity) {
+              getAgentActivity().then((act) => isMountedRef.current && setActivityData(act)).catch(() => {});
+            }
+          }}
+        />
       )}
 
       {/* TAB 3: Recommended Actions & Prepared Human Confirmations */}

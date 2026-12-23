@@ -113,10 +113,15 @@ async function handle(response, fallbackMessage) {
   return data;
 }
 
-async function buildAuthHeaders(existingHeaders = {}, explicitToken = null) {
+async function buildAuthHeaders(existingHeaders = {}, explicitToken = null, forceOverride = false) {
   const headers = { ...existingHeaders };
-  const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
-  if (hasAuthHeader) return headers;
+  const existingAuthKey = Object.keys(headers).find((k) => k.toLowerCase() === 'authorization');
+  if (forceOverride && explicitToken) {
+    if (existingAuthKey) delete headers[existingAuthKey];
+    headers.Authorization = `Bearer ${explicitToken}`;
+    return headers;
+  }
+  if (existingAuthKey) return headers;
 
   const token = explicitToken || (tokenProvider ? await tokenProvider() : null);
   if (token) {
@@ -126,10 +131,16 @@ async function buildAuthHeaders(existingHeaders = {}, explicitToken = null) {
 }
 
 async function request(path, options = {}, fallbackMessage = 'Request failed.') {
-  const performFetch = async (explicitToken = null) => {
-    const headers = await buildAuthHeaders(options.headers || {}, explicitToken);
+  const { _skipAuthRetry = false, ...fetchOptions } = options || {};
+  let lastTokenSent = null;
+
+  const performFetch = async (explicitToken = null, forceOverride = false) => {
+    const headers = await buildAuthHeaders(fetchOptions.headers || {}, explicitToken, forceOverride);
+    const authHeaderKey = Object.keys(headers).find((k) => k.toLowerCase() === 'authorization');
+    const authHeaderVal = authHeaderKey ? String(headers[authHeaderKey] || '') : '';
+    lastTokenSent = authHeaderVal.replace(/^Bearer\s+/i, '').trim() || null;
     try {
-      return await fetch(`${API_BASE}${path}`, { ...options, headers });
+      return await fetch(`${API_BASE}${path}`, { ...fetchOptions, headers });
     } catch (e) {
       throw new Error(`Cannot reach the ProofHire backend at ${API_BASE}. Is it running?`);
     }
@@ -137,10 +148,10 @@ async function request(path, options = {}, fallbackMessage = 'Request failed.') 
 
   let response = await performFetch();
 
-  if (response.status === 401 && unauthorizedHandler) {
-    const refreshedToken = await unauthorizedHandler();
+  if (response.status === 401 && unauthorizedHandler && !_skipAuthRetry) {
+    const refreshedToken = await unauthorizedHandler(lastTokenSent);
     if (refreshedToken) {
-      response = await performFetch(refreshedToken);
+      response = await performFetch(refreshedToken, true);
     }
   }
 
@@ -160,9 +171,13 @@ const jobBody = (job) =>
       : {}
   );
 
-export async function getAuthMe(explicitToken = null) {
+export async function getAuthMe(explicitToken = null, options = {}) {
   const headers = explicitToken ? { Authorization: `Bearer ${explicitToken}` } : {};
-  const data = await request('/api/auth/me', { headers }, 'Failed to load user profile.');
+  const data = await request(
+    '/api/auth/me',
+    { headers, _skipAuthRetry: Boolean(options?._skipAuthRetry) },
+    'Failed to load user profile.'
+  );
   return data.user;
 }
 
@@ -247,6 +262,91 @@ export async function updateUserPermissions(userId, customPermissions) {
 
 export async function getRolesCatalog() {
   return request('/api/roles', {}, 'Failed to load roles catalog.');
+}
+
+export async function getRoleMasterList({ q = '', status = '' } = {}) {
+  const params = new URLSearchParams();
+  if (q && q.trim()) params.set('q', q.trim());
+  if (status && status !== 'all') params.set('status', status);
+  const qs = params.toString();
+  return request(`/api/role-master${qs ? `?${qs}` : ''}`, {}, 'Failed to load Role Master.');
+}
+
+export async function getRoleMasterDetail(roleId) {
+  const data = await request(`/api/role-master/${roleId}`, {}, 'Failed to load role details.');
+  return data.role;
+}
+
+export async function getRoleMasterPermissions() {
+  return request('/api/role-master/permissions', {}, 'Failed to load system permissions.');
+}
+
+export async function createRoleMaster(payload) {
+  const data = await request(
+    '/api/role-master',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    },
+    'Failed to create role.'
+  );
+  return data.role;
+}
+
+export async function updateRoleMaster(roleId, payload) {
+  const data = await request(
+    `/api/role-master/${roleId}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    },
+    'Failed to update role.'
+  );
+  return data.role;
+}
+
+export async function duplicateRoleMaster(roleId, payload = {}) {
+  const data = await request(
+    `/api/role-master/${roleId}/duplicate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    },
+    'Failed to duplicate role.'
+  );
+  return data.role;
+}
+
+export async function setRoleMasterStatus(roleId, isActive, reassignToRoleId = null) {
+  const body = { is_active: Boolean(isActive) };
+  if (reassignToRoleId !== null && reassignToRoleId !== undefined && reassignToRoleId !== '') {
+    body.reassign_to_role_id = Number(reassignToRoleId);
+  }
+  const data = await request(
+    `/api/role-master/${roleId}/status`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    },
+    'Failed to update role status.'
+  );
+  return data.role;
+}
+
+export async function deleteRoleMaster(roleId, reassignToRoleId = null) {
+  const qs =
+    reassignToRoleId !== null && reassignToRoleId !== undefined && reassignToRoleId !== ''
+      ? `?reassign_to_role_id=${encodeURIComponent(reassignToRoleId)}`
+      : '';
+  return request(
+    `/api/role-master/${roleId}${qs}`,
+    { method: 'DELETE' },
+    'Failed to delete role.'
+  );
 }
 
 export async function getAuditLogs(limit = 100) {
@@ -770,6 +870,7 @@ export async function getInterviewMetadata() {
 export async function getInterviewAssignments(filters = {}) {
   const params = new URLSearchParams();
   if (filters.q) params.set('q', filters.q);
+  if (filters.job_master_id) params.set('job_master_id', String(filters.job_master_id));
   if (filters.job_title && filters.job_title !== 'all') params.set('job_title', filters.job_title);
   if (filters.round_name && filters.round_name !== 'all') params.set('round_name', filters.round_name);
   if (filters.interviewer_user_id && filters.interviewer_user_id !== 'all') {
@@ -783,6 +884,27 @@ export async function getInterviewAssignments(filters = {}) {
     `/api/interviews/assignments${qs ? `?${qs}` : ''}`,
     {},
     'Failed to load interview assignments.'
+  );
+}
+
+export async function getInterviewAssignmentOptions(jobMasterId = null) {
+  const qs = jobMasterId ? `?job_master_id=${encodeURIComponent(String(jobMasterId))}` : '';
+  return request(
+    `/api/interviews/assignment-options${qs}`,
+    {},
+    'Failed to load interview assignment options.'
+  );
+}
+
+export async function createAndScheduleInterviewAssignment(payload) {
+  return request(
+    '/api/interviews/assignments',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    },
+    'Failed to create and schedule interview assignment.'
   );
 }
 
@@ -896,13 +1018,17 @@ export async function getRoundPreparationNote(roundInstanceId) {
   return data.note;
 }
 
-export async function saveRoundPreparationNote(roundInstanceId, notes) {
+export async function saveRoundPreparationNote(roundInstanceId, notes, conductData = null) {
+  const payload = { notes };
+  if (conductData !== null && conductData !== undefined) {
+    payload.conduct_data = conductData;
+  }
   const data = await request(
     `/api/interviews/rounds/${Number(roundInstanceId)}/preparation-notes`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notes })
+      body: JSON.stringify(payload)
     },
     'Failed to save preparation notes.'
   );
@@ -1151,6 +1277,15 @@ export async function getCandidateInterviewEvaluation(candidateId) {
     'Failed to load candidate interview evaluation.'
   );
   return data.interviewEvaluation;
+}
+
+export async function getCandidateConsolidatedFeedback(candidateId) {
+  const data = await request(
+    `/api/candidates/${numericId(candidateId)}/consolidated-feedback`,
+    {},
+    'Failed to load consolidated candidate feedback.'
+  );
+  return data.consolidated_feedback;
 }
 
 // -----------------------------------------------------------------------------
@@ -1551,9 +1686,37 @@ export async function askHiringAssistant(payload) {
   return data.reply;
 }
 
+export async function getAssistantContext({
+  screen = '',
+  candidateId = null,
+  jobMasterId = null,
+  interviewRoundId = null
+} = {}) {
+  const params = new URLSearchParams();
+  if (screen) params.set('screen', screen);
+  if (candidateId) params.set('candidate_id', String(candidateId));
+  if (jobMasterId) params.set('job_master_id', String(jobMasterId));
+  if (interviewRoundId) params.set('interview_round_id', String(interviewRoundId));
+  const qs = params.toString();
+  const data = await request(
+    `/api/assistant/context${qs ? `?${qs}` : ''}`,
+    {},
+    'Failed to load assistant context.'
+  );
+  return data.context;
+}
+
 export async function getAssistantConversations() {
   const data = await request('/api/assistant/conversations', {}, 'Failed to load assistant chat history.');
   return data.conversations || [];
+}
+
+export async function clearAssistantConversation(conversationId) {
+  return request(
+    `/api/assistant/conversations/${conversationId}`,
+    { method: 'DELETE' },
+    'Failed to clear assistant conversation.'
+  );
 }
 
 export async function prepareAssistantAction(payload) {
@@ -1829,6 +1992,14 @@ const apiService = {
   changeUserStatus,
   updateUserPermissions,
   getRolesCatalog,
+  getRoleMasterList,
+  getRoleMasterDetail,
+  getRoleMasterPermissions,
+  createRoleMaster,
+  updateRoleMaster,
+  duplicateRoleMaster,
+  setRoleMasterStatus,
+  deleteRoleMaster,
   getAuditLogs,
   getAvailableInterviewers,
   getCandidateAssignments,
@@ -1865,6 +2036,8 @@ const apiService = {
   initiateCandidateInterviewProcess,
   getInterviewMetadata,
   getInterviewAssignments,
+  getInterviewAssignmentOptions,
+  createAndScheduleInterviewAssignment,
   getInterviewRoundDetail,
   assignRoundInterviewers,
   checkRoundScheduleConflicts,
@@ -1902,6 +2075,7 @@ const apiService = {
   getFeedbackHistory,
   requestFeedbackRevision,
   getCandidateInterviewEvaluation,
+  getCandidateConsolidatedFeedback,
   getApprovalCenterList,
   getAssignableApprovers,
   getApprovalDetail,
@@ -1938,8 +2112,10 @@ const apiService = {
   getAssistantInsights,
   getAssistantRecommendations,
   getAssistantCandidateSummary,
+  getAssistantContext,
   askHiringAssistant,
   getAssistantConversations,
+  clearAssistantConversation,
   prepareAssistantAction,
   getAssistantActions,
   confirmAssistantAction,

@@ -48,7 +48,10 @@ function MetricMiniBar({ title, items = [], color = '#2563eb' }) {
   );
 }
 
-export default function RecruitmentAnalyticsScreen({ onViewCandidate = null }) {
+export default function RecruitmentAnalyticsScreen({
+  onViewCandidate = null,
+  assistantDraft = null
+}) {
   const [data, setData] = useState(null);
   const [filterOpts, setFilterOpts] = useState({ jobs: [], departments: [] });
   const [loading, setLoading] = useState(true);
@@ -83,6 +86,17 @@ export default function RecruitmentAnalyticsScreen({ onViewCandidate = null }) {
   useEffect(() => {
     loadAnalytics();
   }, [loadAnalytics]);
+
+  useEffect(() => {
+    if (!assistantDraft || !assistantDraft.appliedToForm || !assistantDraft.data) return;
+    const d = assistantDraft.data;
+    setFilters((prev) => ({
+      ...prev,
+      job_master_id: d.job_master_id ? String(d.job_master_id) : prev.job_master_id,
+      start_date: d.start_date || prev.start_date,
+      end_date: d.end_date || prev.end_date
+    }));
+  }, [assistantDraft]);
 
   const handleOpenStage = async (stage) => {
     setDrillStage(stage);
